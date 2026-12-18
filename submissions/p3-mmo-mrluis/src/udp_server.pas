@@ -212,17 +212,12 @@ type
     VisCount: Integer;
   end;
 
-  TStateRec = record
-    Id: UInt32;
-    X, Y: Single;
-    Flags: Byte;
-  end;
-
   TWorkerScratch = record
     InViewStamp: array of UInt32;
     KeepStamp: array of UInt32;
     CurStamp: UInt32;
-    StateScratch: array of TStateRec;
+    { This tick's STATE records, already in wire format (13 bytes each) }
+    StateBytes: array of Byte;
     LeaveScratch: array of UInt32;
     OutDgrams: array of TByteBuf;
 {$IFDEF LINUX}
@@ -395,7 +390,7 @@ begin
     SetLength(WorkerScratch[I].InViewStamp, MAX_PLAYERS_CAP);
     SetLength(WorkerScratch[I].KeepStamp, MAX_PLAYERS_CAP);
     WorkerScratch[I].CurStamp := 1;
-    SetLength(WorkerScratch[I].StateScratch, 1024);
+    SetLength(WorkerScratch[I].StateBytes, 1024 * STATE_REC_SIZE);
     SetLength(WorkerScratch[I].LeaveScratch, 1024);
     SetLength(WorkerScratch[I].OutDgrams, 64);
   end;
@@ -1612,13 +1607,8 @@ begin
     WriteU8(P, Pos, OP_STATE);
     WriteU32(P, Pos, Tick);
     WriteU16(P, Pos, Word(RecsHere));
-    for I := 0 to RecsHere - 1 do
-    begin
-      WriteU32(P, Pos, W.StateScratch[StatePos + I].Id);
-      WriteF32(P, Pos, W.StateScratch[StatePos + I].X);
-      WriteF32(P, Pos, W.StateScratch[StatePos + I].Y);
-      WriteU8(P, Pos, W.StateScratch[StatePos + I].Flags);
-    end;
+    Move(W.StateBytes[StatePos * STATE_REC_SIZE], P[Pos], RecsHere * STATE_REC_SIZE);
+    Inc(Pos, RecsHere * STATE_REC_SIZE);
     Inc(StatePos, RecsHere);
   end;
 
@@ -1701,6 +1691,23 @@ begin
 {$ENDIF}
 end;
 
+{ Append STATE record Idx (u32 id, f32 x, f32 y, u8 flags) in wire format.
+  The wire is little-endian and so are the hosts (x86-64, arm64), so each
+  field is a single 4-byte store instead of four shifted byte writes. }
+procedure PutStateRec(var W: TWorkerScratch; Idx: Integer; OId: UInt32;
+  Ox, Oy: Single; OFlags: Byte); inline;
+var
+  Off: Integer;
+begin
+  Off := Idx * STATE_REC_SIZE;
+  if Off + STATE_REC_SIZE > Length(W.StateBytes) then
+    SetLength(W.StateBytes, Length(W.StateBytes) * 2);
+  Move(OId, W.StateBytes[Off], 4);
+  Move(Ox, W.StateBytes[Off + 4], 4);
+  Move(Oy, W.StateBytes[Off + 8], 4);
+  W.StateBytes[Off + 12] := OFlags;
+end;
+
 procedure AddVisibleNeighbor(Slot, Other: Integer; Ox, Oy: Single; OId: UInt32; OFlags: Byte;
   DistSq: Single; TickPhase: Cardinal; var W: TWorkerScratch; var StateCount: Integer); inline;
 var
@@ -1715,12 +1722,7 @@ begin
       player's id so each tick carries a quarter of them instead of all on one }
     if (DistSq <= Single(NEAR_RADIUS_SQ)) or (((TickPhase + (OId and 3)) and 3) = 0) then
     begin
-      if StateCount >= Length(W.StateScratch) then
-        SetLength(W.StateScratch, Length(W.StateScratch) * 2);
-      W.StateScratch[StateCount].Id := OId;
-      W.StateScratch[StateCount].X := Ox;
-      W.StateScratch[StateCount].Y := Oy;
-      W.StateScratch[StateCount].Flags := OFlags;
+      PutStateRec(W, StateCount, OId, Ox, Oy, OFlags);
       Inc(StateCount);
     end;
   end
@@ -1744,12 +1746,7 @@ begin
     if RelPtr <> nil then
       BuildInfoFrame(RelPtr, OId, Players[Other].Name);
 
-    if StateCount >= Length(W.StateScratch) then
-      SetLength(W.StateScratch, Length(W.StateScratch) * 2);
-    W.StateScratch[StateCount].Id := OId;
-    W.StateScratch[StateCount].X := Ox;
-    W.StateScratch[StateCount].Y := Oy;
-    W.StateScratch[StateCount].Flags := OFlags;
+    PutStateRec(W, StateCount, OId, Ox, Oy, OFlags);
     Inc(StateCount);
   end;
 end;
@@ -1811,8 +1808,8 @@ end;
 
 procedure ProcessVisibilityAndSend4(Slot: Integer; var W: TWorkerScratch);
 var
-  I, Cx0, Cx1, Cy0, Cy1, Gx, Gy, Cell, K, KEnd, Lane, Other, StateCount: Integer;
-  Px, Py, Ox, Oy, Dx, Dy, DistSq, Ex, Ey, EySq: Single;
+  I, Cx0, Cx1, Cy0, Cy1, Gy, Cell, K, KEnd, Lane, Other, StateCount: Integer;
+  Px, Py, Ox, Oy, Dx, Dy, DistSq, Half, Ey, EySq: Single;
   Px4, Py4, Keep4: array[0..3] of Single;
   Vpx, Vpy, VKeepSq, Vdx, Vdy, Vd2: TS4;
   Mask: Cardinal;
@@ -1847,15 +1844,11 @@ begin
   Vpy := VectorLoad(TS4, @Py4[0]);
   VKeepSq := VectorLoad(TS4, @Keep4[0]);
 
-  { Cells overlapping [P - AOI_KEEP, P + AOI_KEEP] on each axis, so the
-  150/155 hysteresis holds on every side, not just the high one }
-  Cx0 := Trunc(Px - Single(AOI_KEEP)) div GRID_CELL;
-  Cx1 := Trunc(Px + Single(AOI_KEEP)) div GRID_CELL;
+  { Rows overlapping [Py - AOI_KEEP, Py + AOI_KEEP], so the 150/155
+  hysteresis holds on every side, not just the high one }
   Cy0 := Trunc(Py - Single(AOI_KEEP)) div GRID_CELL;
   Cy1 := Trunc(Py + Single(AOI_KEEP)) div GRID_CELL;
-  if Cx0 < 0 then Cx0 := 0;
   if Cy0 < 0 then Cy0 := 0;
-  if Cx1 >= GRID_DIM then Cx1 := GRID_DIM - 1;
   if Cy1 >= GRID_DIM then Cy1 := GRID_DIM - 1;
 
   StateCount := 0;
@@ -1870,47 +1863,44 @@ begin
       if Ey < 0.0 then Ey := 0.0;
     end;
     EySq := Ey * Ey;
-    for Gx := Cx0 to Cx1 do
+    if EySq > Single(AOI_KEEP_SQ) then Continue;
+    { The circle's half-width at this row's nearest y (plus a hair against
+      rounding) gives the row's cells; the grid stores a row's cells back to
+      back, so they are one contiguous run of entries }
+    Half := Sqrt(Single(AOI_KEEP_SQ) - EySq) + 0.01;
+    Cx0 := Trunc(Px - Half) div GRID_CELL;
+    Cx1 := Trunc(Px + Half) div GRID_CELL;
+    if Cx0 < 0 then Cx0 := 0;
+    if Cx1 >= GRID_DIM then Cx1 := GRID_DIM - 1;
+    Cell := Gy * GRID_DIM;
+    K := CellStart[Cell + Cx0];
+    KEnd := CellStart[Cell + Cx1] + CellCounts[Cell + Cx1];
+    while K + 4 <= KEnd do
     begin
-      { Skip cells whose nearest point is beyond AOI_KEEP (the corners) }
-      Ex := Single(Gx * GRID_CELL) - Px;
-      if Ex < 0.0 then
+      Vdx := VectorLoad(TS4, @GridX[K]) - Vpx;
+      Vdy := VectorLoad(TS4, @GridY[K]) - Vpy;
+      Vd2 := Vdx * Vdx + Vdy * Vdy;
+      Mask := VectorMask(Vd2 <= VKeepSq);
+      { Visit only the lanes that hit: lowest set bit, then clear it }
+      while Mask <> 0 do
       begin
-        Ex := Px - Single((Gx + 1) * GRID_CELL);
-        if Ex < 0.0 then Ex := 0.0;
+        Lane := Integer(CountTrailingZeros(Mask));
+        AddVisibleNeighbor(Slot, GridSlot[K + Lane], GridX[K + Lane], GridY[K + Lane],
+          GridId[K + Lane], GridFlags[K + Lane], Vd2[Lane + 1], TickPhase, W, StateCount);
+        Mask := Mask and (Mask - 1);
       end;
-      if Ex * Ex + EySq > Single(AOI_KEEP_SQ) then Continue;
-      Cell := Gy * GRID_DIM + Gx;
-      K := CellStart[Cell];
-      KEnd := K + CellCounts[Cell];
-      while K + 4 <= KEnd do
-      begin
-        Vdx := VectorLoad(TS4, @GridX[K]) - Vpx;
-        Vdy := VectorLoad(TS4, @GridY[K]) - Vpy;
-        Vd2 := Vdx * Vdx + Vdy * Vdy;
-        Mask := VectorMask(Vd2 <= VKeepSq);
-        if Mask <> 0 then
-        begin
-          for Lane := 0 to 3 do
-          begin
-            if (Mask and (Cardinal(1) shl Lane)) <> 0 then
-              AddVisibleNeighbor(Slot, GridSlot[K + Lane], GridX[K + Lane], GridY[K + Lane],
-                GridId[K + Lane], GridFlags[K + Lane], Vd2[Lane + 1], TickPhase, W, StateCount);
-          end;
-        end;
-        Inc(K, 4);
-      end;
-      while K < KEnd do
-      begin
-        Ox := GridX[K];
-        Oy := GridY[K];
-        Dx := Ox - Px;
-        Dy := Oy - Py;
-        DistSq := Dx * Dx + Dy * Dy;
-        if DistSq <= Single(AOI_KEEP_SQ) then
-          AddVisibleNeighbor(Slot, GridSlot[K], Ox, Oy, GridId[K], GridFlags[K], DistSq, TickPhase, W, StateCount);
-        Inc(K);
-      end;
+      Inc(K, 4);
+    end;
+    while K < KEnd do
+    begin
+      Ox := GridX[K];
+      Oy := GridY[K];
+      Dx := Ox - Px;
+      Dy := Oy - Py;
+      DistSq := Dx * Dx + Dy * Dy;
+      if DistSq <= Single(AOI_KEEP_SQ) then
+        AddVisibleNeighbor(Slot, GridSlot[K], Ox, Oy, GridId[K], GridFlags[K], DistSq, TickPhase, W, StateCount);
+      Inc(K);
     end;
   end;
 
@@ -1920,8 +1910,8 @@ end;
 [Target('avx2')]
 procedure ProcessVisibilityAndSend8(Slot: Integer; var W: TWorkerScratch);
 var
-  I, Cx0, Cx1, Cy0, Cy1, Gx, Gy, Cell, K, KEnd, Lane, Other, StateCount: Integer;
-  Px, Py, Ox, Oy, Dx, Dy, DistSq, Ex, Ey, EySq: Single;
+  I, Cx0, Cx1, Cy0, Cy1, Gy, Cell, K, KEnd, Lane, Other, StateCount: Integer;
+  Px, Py, Ox, Oy, Dx, Dy, DistSq, Half, Ey, EySq: Single;
   Px8, Py8, Keep8: array[0..7] of Single;
   Vpx, Vpy, VKeepSq, Vdx, Vdy, Vd2: TS8;
   Mask: Cardinal;
@@ -1956,15 +1946,11 @@ begin
   Vpy := VectorLoad(TS8, @Py8[0]);
   VKeepSq := VectorLoad(TS8, @Keep8[0]);
 
-  { Cells overlapping [P - AOI_KEEP, P + AOI_KEEP] on each axis, so the
-  150/155 hysteresis holds on every side, not just the high one }
-  Cx0 := Trunc(Px - Single(AOI_KEEP)) div GRID_CELL;
-  Cx1 := Trunc(Px + Single(AOI_KEEP)) div GRID_CELL;
+  { Rows overlapping [Py - AOI_KEEP, Py + AOI_KEEP], so the 150/155
+  hysteresis holds on every side, not just the high one }
   Cy0 := Trunc(Py - Single(AOI_KEEP)) div GRID_CELL;
   Cy1 := Trunc(Py + Single(AOI_KEEP)) div GRID_CELL;
-  if Cx0 < 0 then Cx0 := 0;
   if Cy0 < 0 then Cy0 := 0;
-  if Cx1 >= GRID_DIM then Cx1 := GRID_DIM - 1;
   if Cy1 >= GRID_DIM then Cy1 := GRID_DIM - 1;
 
   StateCount := 0;
@@ -1979,47 +1965,44 @@ begin
       if Ey < 0.0 then Ey := 0.0;
     end;
     EySq := Ey * Ey;
-    for Gx := Cx0 to Cx1 do
+    if EySq > Single(AOI_KEEP_SQ) then Continue;
+    { The circle's half-width at this row's nearest y (plus a hair against
+      rounding) gives the row's cells; the grid stores a row's cells back to
+      back, so they are one contiguous run of entries }
+    Half := Sqrt(Single(AOI_KEEP_SQ) - EySq) + 0.01;
+    Cx0 := Trunc(Px - Half) div GRID_CELL;
+    Cx1 := Trunc(Px + Half) div GRID_CELL;
+    if Cx0 < 0 then Cx0 := 0;
+    if Cx1 >= GRID_DIM then Cx1 := GRID_DIM - 1;
+    Cell := Gy * GRID_DIM;
+    K := CellStart[Cell + Cx0];
+    KEnd := CellStart[Cell + Cx1] + CellCounts[Cell + Cx1];
+    while K + 8 <= KEnd do
     begin
-      { Skip cells whose nearest point is beyond AOI_KEEP (the corners) }
-      Ex := Single(Gx * GRID_CELL) - Px;
-      if Ex < 0.0 then
+      Vdx := VectorLoad(TS8, @GridX[K]) - Vpx;
+      Vdy := VectorLoad(TS8, @GridY[K]) - Vpy;
+      Vd2 := Vdx * Vdx + Vdy * Vdy;
+      Mask := VectorMask(Vd2 <= VKeepSq);
+      { Visit only the lanes that hit: lowest set bit, then clear it }
+      while Mask <> 0 do
       begin
-        Ex := Px - Single((Gx + 1) * GRID_CELL);
-        if Ex < 0.0 then Ex := 0.0;
+        Lane := Integer(CountTrailingZeros(Mask));
+        AddVisibleNeighbor(Slot, GridSlot[K + Lane], GridX[K + Lane], GridY[K + Lane],
+          GridId[K + Lane], GridFlags[K + Lane], Vd2[Lane + 1], TickPhase, W, StateCount);
+        Mask := Mask and (Mask - 1);
       end;
-      if Ex * Ex + EySq > Single(AOI_KEEP_SQ) then Continue;
-      Cell := Gy * GRID_DIM + Gx;
-      K := CellStart[Cell];
-      KEnd := K + CellCounts[Cell];
-      while K + 8 <= KEnd do
-      begin
-        Vdx := VectorLoad(TS8, @GridX[K]) - Vpx;
-        Vdy := VectorLoad(TS8, @GridY[K]) - Vpy;
-        Vd2 := Vdx * Vdx + Vdy * Vdy;
-        Mask := VectorMask(Vd2 <= VKeepSq);
-        if Mask <> 0 then
-        begin
-          for Lane := 0 to 7 do
-          begin
-            if (Mask and (Cardinal(1) shl Lane)) <> 0 then
-              AddVisibleNeighbor(Slot, GridSlot[K + Lane], GridX[K + Lane], GridY[K + Lane],
-                GridId[K + Lane], GridFlags[K + Lane], Vd2[Lane + 1], TickPhase, W, StateCount);
-          end;
-        end;
-        Inc(K, 8);
-      end;
-      while K < KEnd do
-      begin
-        Ox := GridX[K];
-        Oy := GridY[K];
-        Dx := Ox - Px;
-        Dy := Oy - Py;
-        DistSq := Dx * Dx + Dy * Dy;
-        if DistSq <= Single(AOI_KEEP_SQ) then
-          AddVisibleNeighbor(Slot, GridSlot[K], Ox, Oy, GridId[K], GridFlags[K], DistSq, TickPhase, W, StateCount);
-        Inc(K);
-      end;
+      Inc(K, 8);
+    end;
+    while K < KEnd do
+    begin
+      Ox := GridX[K];
+      Oy := GridY[K];
+      Dx := Ox - Px;
+      Dy := Oy - Py;
+      DistSq := Dx * Dx + Dy * Dy;
+      if DistSq <= Single(AOI_KEEP_SQ) then
+        AddVisibleNeighbor(Slot, GridSlot[K], Ox, Oy, GridId[K], GridFlags[K], DistSq, TickPhase, W, StateCount);
+      Inc(K);
     end;
   end;
 
