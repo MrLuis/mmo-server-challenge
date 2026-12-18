@@ -253,6 +253,9 @@ var
 
   { SoA movement & flat counting-sort spatial grid }
   UseAvx2: Boolean = False;
+  LeaderboardPending: Boolean = False;
+  LeaderboardLen: Integer = 0;
+  LeaderboardBuf: array[0..255] of Byte;
   PosX: array[0..MAX_PLAYERS_CAP - 1] of Single;
   PosY: array[0..MAX_PLAYERS_CAP - 1] of Single;
   NormDx: array[0..MAX_PLAYERS_CAP - 1] of Single;
@@ -1231,23 +1234,75 @@ begin
   end;
 end;
 
-procedure RebuildSpatialGrid;
+procedure PrepareTickGrid(Now: UInt64; NeedLb: Boolean);
 var
-  I, Cx, Cy, Cell, Acc, K: Integer;
+  I, J, Limit, Cx, Cy, Cell, Acc, K, TopCount, Pos, BodyLen: Integer;
+  TopSlots: array[0..4] of Integer;
+  S: UInt64;
 begin
   FillChar(CellCounts[0], SizeOf(CellCounts), 0);
-  for I := 0 to MaxSlotUsed do
+  TopCount := 0;
+  Limit := MaxSlotUsed;
+  for I := 0 to Limit do
   begin
-    if Players[I].Active and Players[I].Welcomed then
+    if Players[I].Active then
     begin
-      Cx := Trunc(PosX[I]) div GRID_CELL;
-      Cy := Trunc(PosY[I]) div GRID_CELL;
-      if Cx < 0 then Cx := 0 else if Cx >= GRID_DIM then Cx := GRID_DIM - 1;
-      if Cy < 0 then Cy := 0 else if Cy >= GRID_DIM then Cy := GRID_DIM - 1;
-      Cell := Cy * GRID_DIM + Cx;
-      PlayerCell[I] := Cell;
-      Inc(CellCounts[Cell]);
+      if Now - Players[I].LastHeardMs > IDLE_TIMEOUT_MS then
+      begin
+        FreePlayerSlot(I);
+        Continue;
+      end;
+      if Players[I].Welcomed then
+      begin
+        if Players[I].PulseFlashTicks > 0 then
+        begin
+          Dec(Players[I].PulseFlashTicks);
+          if Players[I].PulseFlashTicks = 0 then
+            UpdatePlayerFlags(I);
+        end;
+        Cx := Trunc(PosX[I]) div GRID_CELL;
+        Cy := Trunc(PosY[I]) div GRID_CELL;
+        if Cx < 0 then Cx := 0 else if Cx >= GRID_DIM then Cx := GRID_DIM - 1;
+        if Cy < 0 then Cy := 0 else if Cy >= GRID_DIM then Cy := GRID_DIM - 1;
+        Cell := Cy * GRID_DIM + Cx;
+        PlayerCell[I] := Cell;
+        Inc(CellCounts[Cell]);
+
+        if NeedLb then
+        begin
+          S := Players[I].SurgeScore;
+          if (TopCount < 5) or (S > Players[TopSlots[TopCount - 1]].SurgeScore) then
+          begin
+            if TopCount < 5 then Inc(TopCount);
+            J := TopCount - 1;
+            while (J > 0) and (S > Players[TopSlots[J - 1]].SurgeScore) do
+            begin
+              TopSlots[J] := TopSlots[J - 1];
+              Dec(J);
+            end;
+            TopSlots[J] := I;
+          end;
+        end;
+      end;
     end;
+  end;
+
+  if NeedLb and (TopCount > 0) then
+  begin
+    Pos := 2;
+    WriteU8(@LeaderboardBuf[0], Pos, OP_EXT_LEADERBOARD);
+    WriteU8(@LeaderboardBuf[0], Pos, Byte(TopCount));
+    for I := 0 to TopCount - 1 do
+    begin
+      WriteU32(@LeaderboardBuf[0], Pos, Players[TopSlots[I]].PlayerId);
+      WriteU64(@LeaderboardBuf[0], Pos, Players[TopSlots[I]].SurgeScore);
+      WriteStr(@LeaderboardBuf[0], Pos, Players[TopSlots[I]].Name);
+    end;
+    BodyLen := Pos - 2;
+    LeaderboardBuf[0] := Byte(BodyLen and $FF);
+    LeaderboardBuf[1] := Byte((BodyLen shr 8) and $FF);
+    LeaderboardLen := Pos;
+    LeaderboardPending := True;
   end;
 
   Acc := 0;
@@ -1528,6 +1583,9 @@ begin
     end;
     Inc(LIdx, LChunk);
   end;
+
+  if LeaderboardPending then
+    EnqueueReliable(Slot, @LeaderboardBuf[0], LeaderboardLen);
 
   SendTickForPlayer(Slot, StateCount, W);
 end;
@@ -1830,7 +1888,6 @@ var
   TopSlots: array[0..4] of Integer;
   TopCount, I, J, Pos, BodyLen: Integer;
   S: UInt64;
-  Buf: array[0..255] of Byte;
 begin
   TopCount := 0;
   for I := 0 to MaxSlotUsed do
@@ -1854,23 +1911,19 @@ begin
   if TopCount = 0 then Exit;
 
   Pos := 2;
-  WriteU8(@Buf[0], Pos, OP_EXT_LEADERBOARD);
-  WriteU8(@Buf[0], Pos, Byte(TopCount));
+  WriteU8(@LeaderboardBuf[0], Pos, OP_EXT_LEADERBOARD);
+  WriteU8(@LeaderboardBuf[0], Pos, Byte(TopCount));
   for I := 0 to TopCount - 1 do
   begin
-    WriteU32(@Buf[0], Pos, Players[TopSlots[I]].PlayerId);
-    WriteU64(@Buf[0], Pos, Players[TopSlots[I]].SurgeScore);
-    WriteStr(@Buf[0], Pos, Players[TopSlots[I]].Name);
+    WriteU32(@LeaderboardBuf[0], Pos, Players[TopSlots[I]].PlayerId);
+    WriteU64(@LeaderboardBuf[0], Pos, Players[TopSlots[I]].SurgeScore);
+    WriteStr(@LeaderboardBuf[0], Pos, Players[TopSlots[I]].Name);
   end;
   BodyLen := Pos - 2;
-  Buf[0] := Byte(BodyLen and $FF);
-  Buf[1] := Byte((BodyLen shr 8) and $FF);
-
-  for I := 0 to MaxSlotUsed do
-  begin
-    if Players[I].Active and Players[I].Welcomed then
-      EnqueueReliable(I, @Buf[0], Pos);
-  end;
+  LeaderboardBuf[0] := Byte(BodyLen and $FF);
+  LeaderboardBuf[1] := Byte((BodyLen shr 8) and $FF);
+  LeaderboardLen := Pos;
+  LeaderboardPending := True;
 end;
 
 procedure StepMovementVec4(Count: Integer);
@@ -2003,14 +2056,7 @@ begin
     { 1. Drain incoming UDP packets }
     DrainSockets(Now);
 
-    { 2. Drop idle sessions }
-    for I := 0 to MaxSlotUsed do
-    begin
-      if Players[I].Active and (Now - Players[I].LastHeardMs > IDLE_TIMEOUT_MS) then
-        FreePlayerSlot(I);
-    end;
-
-    { 3. Advance hotspot every 1200 ticks }
+    { 2. Advance hotspot every 1200 ticks }
     if (Tick > 0) and ((Tick mod HOTSPOT_EVERY_TICKS) = 0) then
     begin
       HotspotAdvance(Hotspot);
@@ -2022,30 +2068,19 @@ begin
       end;
     end;
 
-    { 4. Vectorized movement & pulse flash update }
+    { 3. Vectorized movement }
     if MaxSlotUsed >= 0 then
     begin
       if UseAvx2 then
         StepMovementVec8(MaxSlotUsed + 1)
       else
         StepMovementVec4(MaxSlotUsed + 1);
-      for I := 0 to MaxSlotUsed do
-      begin
-        if Players[I].PulseFlashTicks > 0 then
-        begin
-          Dec(Players[I].PulseFlashTicks);
-          if Players[I].PulseFlashTicks = 0 then
-            UpdatePlayerFlags(I);
-        end;
-      end;
     end;
 
-    { 4b. Broadcast Top-5 Surge Leaderboard every 2 seconds }
-    if (Tick > 0) and ((Tick mod 40) = 0) then
-      BroadcastLeaderboard;
+    { 4. Fused idle-drop, pulse-flash, leaderboard & spatial grid build }
+    PrepareTickGrid(Now, (Tick > 0) and ((Tick mod 100) = 0));
 
-    { 5. Spatial grid + parallel visibility + send snapshots }
-    RebuildSpatialGrid;
+    { 5. Parallel visibility + send snapshots }
     if MaxSlotUsed >= 0 then
     begin
       c_pthread_mutex_lock(@WorkMutex[0]);
@@ -2058,6 +2093,7 @@ begin
         c_pthread_cond_wait(@WorkDoneCond[0], @WorkMutex[0]);
       c_pthread_mutex_unlock(@WorkMutex[0]);
     end;
+    LeaderboardPending := False;
 
     Inc(Tick);
     SleepUntilMs(NextTickMs);
