@@ -127,6 +127,7 @@ function c_sendto(s: LongInt; buf: Pointer; len: LongInt; flags: LongInt; dst: P
 {$IFDEF LINUX}
 function c_sendmmsg(sockfd: LongInt; msgvec: Pointer; vlen: LongWord; flags: LongInt): LongInt; cdecl; external 'c' name 'sendmmsg';
 function c_recvmmsg(sockfd: LongInt; msgvec: Pointer; vlen: LongWord; flags: LongInt; timeout: Pointer): LongInt; cdecl; external 'c' name 'recvmmsg';
+function c_errno_location: PInteger; cdecl; external 'c' name '__errno_location';
 {$ENDIF}
 function c_setsockopt(s: LongInt; level, optname: LongInt; optval: Pointer; optlen: LongInt): LongInt; cdecl; external 'c' name 'setsockopt';
 function c_sysconf(name: LongInt): Int64; cdecl; external 'c' name 'sysconf';
@@ -144,6 +145,7 @@ const
   SO_SNDBUF  = {$IFDEF DARWIN}$1001{$ELSE}7{$ENDIF};
   SO_RCVBUF  = {$IFDEF DARWIN}$1002{$ELSE}8{$ENDIF};
 {$IFDEF LINUX}
+  EINTR           = 4;
   IPPROTO_IP      = 0;
   IP_MTU_DISCOVER = 10;
   IP_PMTUDISC_DO  = 2;
@@ -1392,6 +1394,28 @@ begin
   end;
 end;
 
+{$IFDEF LINUX}
+procedure FlushTxBatch(SIdx: Integer; var W: TWorkerScratch);
+var
+  Done, Total, R: Integer;
+begin
+  Total := W.TxCounts[SIdx];
+  Done := 0;
+  while Done < Total do
+  begin
+    R := c_sendmmsg(Sockets[SIdx], @W.TxMsgs[SIdx, Done], LongWord(Total - Done), 0);
+    if R <= 0 then
+    begin
+      if c_errno_location^ = EINTR then
+        Continue;
+      Break;
+    end;
+    Inc(Done, R);
+  end;
+  W.TxCounts[SIdx] := 0;
+end;
+{$ENDIF}
+
 procedure SendTickForPlayer(Slot: Integer; StateCount: Integer; var W: TWorkerScratch);
 var
   NumDgrams, Cap, I, Idx, Pos, NRelHere, Avail, RecsHere, StatePos, MaxRecs: Integer;
@@ -1530,10 +1554,7 @@ begin
     if SliceN > 64 then SliceN := 64;
     TotalBytes := (SliceN - 1) * DGRAM_MAX + W.OutDgrams[SliceStart + SliceN - 1].Len;
     if W.TxCounts[SIdx] >= TX_BATCH then
-    begin
-      c_sendmmsg(Sockets[SIdx], @W.TxMsgs[SIdx, 0], LongWord(W.TxCounts[SIdx]), 0);
-      W.TxCounts[SIdx] := 0;
-    end;
+      FlushTxBatch(SIdx, W);
     C := W.TxCounts[SIdx];
     if Length(W.TxBufs[SIdx, C]) < TotalBytes then
       SetLength(W.TxBufs[SIdx, C], TotalBytes);
@@ -1906,10 +1927,7 @@ begin
     for I := 0 to High(Sockets) do
     begin
       if (I < MAX_PORTS) and (WorkerScratch[WId].TxCounts[I] > 0) then
-      begin
-        c_sendmmsg(Sockets[I], @WorkerScratch[WId].TxMsgs[I, 0], LongWord(WorkerScratch[WId].TxCounts[I]), 0);
-        WorkerScratch[WId].TxCounts[I] := 0;
-      end;
+        FlushTxBatch(I, WorkerScratch[WId]);
     end;
 {$ENDIF}
 
