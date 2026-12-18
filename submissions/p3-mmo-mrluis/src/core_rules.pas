@@ -53,6 +53,7 @@ function SplitMixDraw(var R: TSplitMix64): Double;
 procedure HotspotInit(var H: THotspotState; Seed: UInt64);
 procedure HotspotAdvance(var H: THotspotState);
 
+procedure NormalizeDir(Dx, Dy: Single; out Nx, Ny: Single);
 procedure StepOpenWorld(var X, Y: Single; Dx, Dy: Single);
 function RollUseOutcome(var R: TSplitMix64; out Reward: UInt64): Word;
 
@@ -128,6 +129,24 @@ begin
   U := 0;
   Move(V, U, 4);
   Result := (U and $7F800000) <> $7F800000;
+end;
+
+procedure NormalizeDir(Dx, Dy: Single; out Nx, Ny: Single);
+var
+  LenSq, Len: Single;
+begin
+  Nx := 0.0;
+  Ny := 0.0;
+  if (not IsFiniteSingle(Dx)) or (not IsFiniteSingle(Dy)) then
+    Exit;
+  LenSq := Dx * Dx + Dy * Dy;
+  if LenSq <= 1e-12 then
+    Exit;
+  Len := Sqrt(LenSq);
+  if Len <= 1e-6 then
+    Exit;
+  Nx := Dx / Len;
+  Ny := Dy / Len;
 end;
 
 procedure StepOpenWorld(var X, Y: Single; Dx, Dy: Single);

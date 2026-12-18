@@ -5,7 +5,7 @@ unit udp_server;
 interface
 
 uses
-  sysutils, core_rules, wire_proto;
+  sysutils, cpu, core_rules, wire_proto;
 
 type
   TServerConfig = record
@@ -135,6 +135,9 @@ const
   SO_RCVBUF  = {$IFDEF DARWIN}$1002{$ELSE}8{$ENDIF};
 
 type
+  TS4 = vector[4] of Single;
+  TS8 = vector[8] of Single;
+
   TRelOut = record
     Seq: UInt32;
     Len: Word;
@@ -162,8 +165,6 @@ type
 
     PlayerId: UInt32;
     Name: string;
-    X, Y: Single;
-    Dx, Dy: Single;
     LastMoveSeq: UInt32;
     HasUsed: Boolean;
     LastUseTick: UInt32;
@@ -241,9 +242,22 @@ var
   IoThreadIds: array of Integer;
   IoThreads: array of Pointer;
 
-  { Spatial grid }
-  GridHead: array[0..GRID_CELLS - 1] of Integer;
-  NextInCell: array of Integer;
+  { SoA movement & flat counting-sort spatial grid }
+  UseAvx2: Boolean = False;
+  PosX: array[0..MAX_PLAYERS_CAP - 1] of Single;
+  PosY: array[0..MAX_PLAYERS_CAP - 1] of Single;
+  NormDx: array[0..MAX_PLAYERS_CAP - 1] of Single;
+  NormDy: array[0..MAX_PLAYERS_CAP - 1] of Single;
+  PlayerCell: array[0..MAX_PLAYERS_CAP - 1] of Integer;
+
+  CellCounts: array[0..GRID_CELLS - 1] of Integer;
+  CellStart: array[0..GRID_CELLS - 1] of Integer;
+  CellCursor: array[0..GRID_CELLS - 1] of Integer;
+  GridX: array[0..MAX_PLAYERS_CAP - 1] of Single;
+  GridY: array[0..MAX_PLAYERS_CAP - 1] of Single;
+  GridSlot: array[0..MAX_PLAYERS_CAP - 1] of Integer;
+  GridId: array[0..MAX_PLAYERS_CAP - 1] of UInt32;
+  GridFlags: array[0..MAX_PLAYERS_CAP - 1] of Byte;
 
   { Worker pool & per-worker scratch buffers }
   NumWorkers: Integer = 1;
@@ -315,12 +329,14 @@ var
 begin
   SetLength(Players, MAX_PLAYERS_CAP);
   SetLength(FreeSlots, MAX_PLAYERS_CAP);
-  SetLength(NextInCell, MAX_PLAYERS_CAP);
+  UseAvx2 := CpuHas(cfAVX2);
   FreeCount := 0;
   for I := MAX_PLAYERS_CAP - 1 downto 0 do
   begin
     Players[I].Active := False;
     Players[I].VisCount := 0;
+    NormDx[I] := 0.0;
+    NormDy[I] := 0.0;
     FreeSlots[FreeCount] := I;
     Inc(FreeCount);
   end;
@@ -357,7 +373,7 @@ begin
   CookieSecret := Mix64(NowMs xor Cfg.HotspotSeed xor UInt64($A5A5A5A55A5A5A5A));
   SplitMixInit(SpawnRng, Cfg.HotspotSeed xor UInt64($123456789ABCDEF0));
   HotspotInit(Hotspot, Cfg.HotspotSeed);
-  FillChar(GridHead[0], SizeOf(GridHead), $FF);
+  FillChar(CellCounts[0], SizeOf(CellCounts), 0);
 end;
 
 procedure SessMapPut(SessId: UInt32; Slot: Integer);
@@ -510,6 +526,8 @@ begin
   Players[Slot].Active := False;
   Players[Slot].Welcomed := False;
   Players[Slot].DropRequested := False;
+  NormDx[Slot] := 0.0;
+  NormDy[Slot] := 0.0;
   Players[Slot].RelHead := 0;
   Players[Slot].RelCount := 0;
   SetLength(Players[Slot].VisSlots, 0);
@@ -641,10 +659,10 @@ begin
           Players[Slot].PlayerId := NextPlayerId;
           Inc(NextPlayerId);
           Players[Slot].Name := SanitizeNamePtr(@Payload[1], NameLen, Players[Slot].PlayerId);
-          Players[Slot].X := Single(500.0 + 9000.0 * SplitMixDraw(SpawnRng));
-          Players[Slot].Y := Single(500.0 + 9000.0 * SplitMixDraw(SpawnRng));
-          Players[Slot].Dx := 0.0;
-          Players[Slot].Dy := 0.0;
+          PosX[Slot] := Single(500.0 + 9000.0 * SplitMixDraw(SpawnRng));
+          PosY[Slot] := Single(500.0 + 9000.0 * SplitMixDraw(SpawnRng));
+          NormDx[Slot] := 0.0;
+          NormDy[Slot] := 0.0;
           Players[Slot].LastMoveSeq := 0;
           Players[Slot].HasUsed := False;
           Players[Slot].LastUseTick := 0;
@@ -660,7 +678,7 @@ begin
           Players[Slot].Flags := 0;
           Players[Slot].Welcomed := True;
 
-          FLen := BuildWelcomeFrame(@Tmp[0], Players[Slot].PlayerId, Tick, Players[Slot].X, Players[Slot].Y, Players[Slot].Name);
+          FLen := BuildWelcomeFrame(@Tmp[0], Players[Slot].PlayerId, Tick, PosX[Slot], PosY[Slot], Players[Slot].Name);
           EnqueueReliable(Slot, @Tmp[0], FLen);
 
           FLen := BuildHotspotFrame(@Tmp[0], Tick, Single(Hotspot.X), Single(Hotspot.Y), Single(HOTSPOT_RADIUS));
@@ -683,8 +701,7 @@ begin
         Dx := ReadF32(Payload, 4);
         Dy := ReadF32(Payload, 8);
         Players[Slot].LastMoveSeq := Seq;
-        Players[Slot].Dx := Dx;
-        Players[Slot].Dy := Dy;
+        NormalizeDir(Dx, Dy, NormDx[Slot], NormDy[Slot]);
       end;
 
     OP_USE:
@@ -755,8 +772,8 @@ begin
         FLen := BuildExtChatFrame(@Tmp[0], Players[Slot].PlayerId, Players[Slot].Name, ChatText);
         EnqueueReliable(Slot, @Tmp[0], FLen);
 
-        Px := Players[Slot].X;
-        Py := Players[Slot].Y;
+        Px := PosX[Slot];
+        Py := PosY[Slot];
         Cx := Trunc(Px) div GRID_CELL;
         Cy := Trunc(Py) div GRID_CELL;
         if Cx < 0 then Cx := 0 else if Cx >= GRID_DIM then Cx := GRID_DIM - 1;
@@ -767,17 +784,16 @@ begin
           for Gx := Cx - 3 to Cx + 3 do
           begin
             if (Gx < 0) or (Gx >= GRID_DIM) then Continue;
-            Other := GridHead[Gy * GRID_DIM + Gx];
-            while Other >= 0 do
+            I := Gy * GRID_DIM + Gx;
+            for Other := CellStart[I] to CellStart[I] + CellCounts[I] - 1 do
             begin
-              if (Other <> Slot) and Players[Other].Active and Players[Other].Welcomed then
+              if GridSlot[Other] <> Slot then
               begin
-                Ox := Players[Other].X - Px;
-                Oy := Players[Other].Y - Py;
+                Ox := GridX[Other] - Px;
+                Oy := GridY[Other] - Py;
                 if Ox * Ox + Oy * Oy <= Single(AOI_RADIUS_SQ) then
-                  EnqueueReliable(Other, @Tmp[0], FLen);
+                  EnqueueReliable(GridSlot[Other], @Tmp[0], FLen);
               end;
-              Other := NextInCell[Other];
             end;
           end;
         end;
@@ -792,8 +808,8 @@ begin
         Players[Slot].LastPulseTick := Tick;
         Players[Slot].PulseFlashTicks := 4;
 
-        Px := Players[Slot].X;
-        Py := Players[Slot].Y;
+        Px := PosX[Slot];
+        Py := PosY[Slot];
         Cx := Trunc(Px) div GRID_CELL;
         Cy := Trunc(Py) div GRID_CELL;
         if Cx < 0 then Cx := 0 else if Cx >= GRID_DIM then Cx := GRID_DIM - 1;
@@ -806,18 +822,17 @@ begin
           for Gx := Cx - 2 to Cx + 2 do
           begin
             if (Gx < 0) or (Gx >= GRID_DIM) then Continue;
-            Other := GridHead[Gy * GRID_DIM + Gx];
-            while Other >= 0 do
+            I := Gy * GRID_DIM + Gx;
+            for Other := CellStart[I] to CellStart[I] + CellCounts[I] - 1 do
             begin
-              if (Other <> Slot) and Players[Other].Active and Players[Other].Welcomed then
+              if GridSlot[Other] <> Slot then
               begin
-                Ox := Players[Other].X - Px;
-                Oy := Players[Other].Y - Py;
+                Ox := GridX[Other] - Px;
+                Oy := GridY[Other] - Py;
                 DistSq := Ox * Ox + Oy * Oy;
                 if DistSq <= 6400.0 then { 80 units }
                   Inc(Hits);
               end;
-              Other := NextInCell[Other];
             end;
           end;
         end;
@@ -839,17 +854,16 @@ begin
           for Gx := Cx - 3 to Cx + 3 do
           begin
             if (Gx < 0) or (Gx >= GRID_DIM) then Continue;
-            Other := GridHead[Gy * GRID_DIM + Gx];
-            while Other >= 0 do
+            I := Gy * GRID_DIM + Gx;
+            for Other := CellStart[I] to CellStart[I] + CellCounts[I] - 1 do
             begin
-              if (Other <> Slot) and Players[Other].Active and Players[Other].Welcomed then
+              if GridSlot[Other] <> Slot then
               begin
-                Ox := Players[Other].X - Px;
-                Oy := Players[Other].Y - Py;
+                Ox := GridX[Other] - Px;
+                Oy := GridY[Other] - Py;
                 if Ox * Ox + Oy * Oy <= Single(AOI_RADIUS_SQ) then
-                  EnqueueReliable(Other, @Tmp[0], FLen);
+                  EnqueueReliable(GridSlot[Other], @Tmp[0], FLen);
               end;
-              Other := NextInCell[Other];
             end;
           end;
         end;
@@ -1210,20 +1224,43 @@ end;
 
 procedure RebuildSpatialGrid;
 var
-  I, Cx, Cy, Cell: Integer;
+  I, Cx, Cy, Cell, Acc, K: Integer;
 begin
-  FillChar(GridHead[0], SizeOf(GridHead), $FF);
+  FillChar(CellCounts[0], SizeOf(CellCounts), 0);
   for I := 0 to MaxSlotUsed do
   begin
     if Players[I].Active and Players[I].Welcomed then
     begin
-      Cx := Trunc(Players[I].X) div GRID_CELL;
-      Cy := Trunc(Players[I].Y) div GRID_CELL;
+      Cx := Trunc(PosX[I]) div GRID_CELL;
+      Cy := Trunc(PosY[I]) div GRID_CELL;
       if Cx < 0 then Cx := 0 else if Cx >= GRID_DIM then Cx := GRID_DIM - 1;
       if Cy < 0 then Cy := 0 else if Cy >= GRID_DIM then Cy := GRID_DIM - 1;
       Cell := Cy * GRID_DIM + Cx;
-      NextInCell[I] := GridHead[Cell];
-      GridHead[Cell] := I;
+      PlayerCell[I] := Cell;
+      Inc(CellCounts[Cell]);
+    end;
+  end;
+
+  Acc := 0;
+  for Cell := 0 to GRID_CELLS - 1 do
+  begin
+    CellStart[Cell] := Acc;
+    CellCursor[Cell] := Acc;
+    Inc(Acc, CellCounts[Cell]);
+  end;
+
+  for I := 0 to MaxSlotUsed do
+  begin
+    if Players[I].Active and Players[I].Welcomed then
+    begin
+      Cell := PlayerCell[I];
+      K := CellCursor[Cell];
+      Inc(CellCursor[Cell]);
+      GridX[K] := PosX[I];
+      GridY[K] := PosY[I];
+      GridSlot[K] := I;
+      GridId[K] := Players[I].PlayerId;
+      GridFlags[K] := Players[I].Flags;
     end;
   end;
 end;
@@ -1339,7 +1376,7 @@ begin
     StartDgram;
   end;
   Pos := Pos + BuildTickEndFrame(@P[Pos], Tick, Players[Slot].LastMoveSeq,
-    Players[Slot].X, Players[Slot].Y, Players[Slot].Flags, Players[Slot].Layer);
+    PosX[Slot], PosY[Slot], Players[Slot].Flags, Players[Slot].Layer);
   FinishCurrentDgram;
 
   { 4. Patch seg/nseg and send }
@@ -1377,107 +1414,62 @@ begin
 {$ENDIF}
 end;
 
-procedure ProcessVisibilityAndSend(Slot: Integer; var W: TWorkerScratch);
+procedure AddVisibleNeighbor(Slot, Other: Integer; Ox, Oy: Single; OId: UInt32; OFlags: Byte;
+  DistSq: Single; FarTick: Boolean; var W: TWorkerScratch; var StateCount: Integer); inline;
 var
-  I, Cx, Cy, Gx, Gy, Other, NewCap: Integer;
-  Px, Py, Ox, Oy, Dx, Dy, DistSq: Single;
-  StateCount, LeaveCount, WriteIdx, FLen, LPos, LChunk, LIdx: Integer;
+  I, NewCap, FLen: Integer;
   RelPtr: PByte;
-  FarTick: Boolean;
 begin
-  Inc(W.CurStamp);
-  if W.CurStamp = 0 then
+  if Other = Slot then Exit;
+  if W.InViewStamp[Other] = W.CurStamp then
   begin
-    FillChar(W.InViewStamp[0], Length(W.InViewStamp) * SizeOf(UInt32), 0);
-    FillChar(W.KeepStamp[0], Length(W.KeepStamp) * SizeOf(UInt32), 0);
-    W.CurStamp := 1;
-  end;
-
-  for I := 0 to Players[Slot].VisCount - 1 do
-  begin
-    Other := Players[Slot].VisSlots[I];
-    if Players[Other].Active and Players[Other].Welcomed and (Players[Other].PlayerId = Players[Slot].VisIds[I]) then
-      W.InViewStamp[Other] := W.CurStamp;
-  end;
-
-  Px := Players[Slot].X;
-  Py := Players[Slot].Y;
-  Cx := Trunc(Px) div GRID_CELL;
-  Cy := Trunc(Py) div GRID_CELL;
-  if Cx < 0 then Cx := 0 else if Cx >= GRID_DIM then Cx := GRID_DIM - 1;
-  if Cy < 0 then Cy := 0 else if Cy >= GRID_DIM then Cy := GRID_DIM - 1;
-
-  StateCount := 0;
-  FarTick := (Tick and 3) = 0;
-
-  for Gy := Cy - 3 to Cy + 3 do
-  begin
-    if (Gy < 0) or (Gy >= GRID_DIM) then Continue;
-    for Gx := Cx - 3 to Cx + 3 do
+    W.KeepStamp[Other] := W.CurStamp;
+    if (DistSq <= Single(NEAR_RADIUS_SQ)) or FarTick then
     begin
-      if (Gx < 0) or (Gx >= GRID_DIM) then Continue;
-      Other := GridHead[Gy * GRID_DIM + Gx];
-      while Other >= 0 do
-      begin
-        if Other <> Slot then
-        begin
-          Ox := Players[Other].X;
-          Oy := Players[Other].Y;
-          Dx := Ox - Px;
-          Dy := Oy - Py;
-          DistSq := Dx * Dx + Dy * Dy;
-
-          if W.InViewStamp[Other] = W.CurStamp then
-          begin
-            if DistSq <= Single(AOI_KEEP_SQ) then
-            begin
-              W.KeepStamp[Other] := W.CurStamp;
-              if (DistSq <= Single(NEAR_RADIUS_SQ)) or FarTick then
-              begin
-                if StateCount >= Length(W.StateScratch) then
-                  SetLength(W.StateScratch, Length(W.StateScratch) * 2);
-                W.StateScratch[StateCount].Id := Players[Other].PlayerId;
-                W.StateScratch[StateCount].X := Ox;
-                W.StateScratch[StateCount].Y := Oy;
-                W.StateScratch[StateCount].Flags := Players[Other].Flags;
-                Inc(StateCount);
-              end;
-            end;
-          end
-          else if DistSq <= Single(AOI_RADIUS_SQ) then
-          begin
-            W.KeepStamp[Other] := W.CurStamp;
-            I := Players[Slot].VisCount;
-            if I >= Length(Players[Slot].VisSlots) then
-            begin
-              NewCap := Length(Players[Slot].VisSlots) * 2;
-              if NewCap < 64 then NewCap := 64;
-              SetLength(Players[Slot].VisSlots, NewCap);
-              SetLength(Players[Slot].VisIds, NewCap);
-            end;
-            Players[Slot].VisSlots[I] := Other;
-            Players[Slot].VisIds[I] := Players[Other].PlayerId;
-            Inc(Players[Slot].VisCount);
-
-            FLen := 8 + Length(Players[Other].Name);
-            RelPtr := AllocReliableBuf(Slot, FLen);
-            if RelPtr <> nil then
-              BuildInfoFrame(RelPtr, Players[Other].PlayerId, Players[Other].Name);
-
-            if StateCount >= Length(W.StateScratch) then
-              SetLength(W.StateScratch, Length(W.StateScratch) * 2);
-            W.StateScratch[StateCount].Id := Players[Other].PlayerId;
-            W.StateScratch[StateCount].X := Ox;
-            W.StateScratch[StateCount].Y := Oy;
-            W.StateScratch[StateCount].Flags := Players[Other].Flags;
-            Inc(StateCount);
-          end;
-        end;
-        Other := NextInCell[Other];
-      end;
+      if StateCount >= Length(W.StateScratch) then
+        SetLength(W.StateScratch, Length(W.StateScratch) * 2);
+      W.StateScratch[StateCount].Id := OId;
+      W.StateScratch[StateCount].X := Ox;
+      W.StateScratch[StateCount].Y := Oy;
+      W.StateScratch[StateCount].Flags := OFlags;
+      Inc(StateCount);
     end;
-  end;
+  end
+  else if DistSq <= Single(AOI_RADIUS_SQ) then
+  begin
+    W.KeepStamp[Other] := W.CurStamp;
+    I := Players[Slot].VisCount;
+    if I >= Length(Players[Slot].VisSlots) then
+    begin
+      NewCap := Length(Players[Slot].VisSlots) * 2;
+      if NewCap < 64 then NewCap := 64;
+      SetLength(Players[Slot].VisSlots, NewCap);
+      SetLength(Players[Slot].VisIds, NewCap);
+    end;
+    Players[Slot].VisSlots[I] := Other;
+    Players[Slot].VisIds[I] := OId;
+    Inc(Players[Slot].VisCount);
 
+    FLen := 8 + Length(Players[Other].Name);
+    RelPtr := AllocReliableBuf(Slot, FLen);
+    if RelPtr <> nil then
+      BuildInfoFrame(RelPtr, OId, Players[Other].Name);
+
+    if StateCount >= Length(W.StateScratch) then
+      SetLength(W.StateScratch, Length(W.StateScratch) * 2);
+    W.StateScratch[StateCount].Id := OId;
+    W.StateScratch[StateCount].X := Ox;
+    W.StateScratch[StateCount].Y := Oy;
+    W.StateScratch[StateCount].Flags := OFlags;
+    Inc(StateCount);
+  end;
+end;
+
+procedure FinishVisibilityAndSend(Slot: Integer; StateCount: Integer; var W: TWorkerScratch);
+var
+  I, Other, LeaveCount, WriteIdx, FLen, LPos, LChunk, LIdx: Integer;
+  RelPtr: PByte;
+begin
   LeaveCount := 0;
   WriteIdx := 0;
   for I := 0 to Players[Slot].VisCount - 1 do
@@ -1522,6 +1514,181 @@ begin
   SendTickForPlayer(Slot, StateCount, W);
 end;
 
+procedure ProcessVisibilityAndSend4(Slot: Integer; var W: TWorkerScratch);
+var
+  I, Cx, Cy, Gx, Gy, Cell, K, KEnd, Lane, Other, StateCount: Integer;
+  Px, Py, Ox, Oy, Dx, Dy, DistSq: Single;
+  Px4, Py4, Keep4: array[0..3] of Single;
+  Vpx, Vpy, VKeepSq, Vdx, Vdy, Vd2: TS4;
+  Mask: Cardinal;
+  FarTick: Boolean;
+begin
+  Inc(W.CurStamp);
+  if W.CurStamp = 0 then
+  begin
+    FillChar(W.InViewStamp[0], Length(W.InViewStamp) * SizeOf(UInt32), 0);
+    FillChar(W.KeepStamp[0], Length(W.KeepStamp) * SizeOf(UInt32), 0);
+    W.CurStamp := 1;
+  end;
+
+  for I := 0 to Players[Slot].VisCount - 1 do
+  begin
+    Other := Players[Slot].VisSlots[I];
+    if Players[Other].Active and Players[Other].Welcomed and (Players[Other].PlayerId = Players[Slot].VisIds[I]) then
+      W.InViewStamp[Other] := W.CurStamp;
+  end;
+
+  Px := PosX[Slot];
+  Py := PosY[Slot];
+  for I := 0 to 3 do
+  begin
+    Px4[I] := Px;
+    Py4[I] := Py;
+    Keep4[I] := Single(AOI_KEEP_SQ);
+  end;
+  Vpx := VectorLoad(TS4, @Px4[0]);
+  Vpy := VectorLoad(TS4, @Py4[0]);
+  VKeepSq := VectorLoad(TS4, @Keep4[0]);
+
+  Cx := Trunc(Px) div GRID_CELL;
+  Cy := Trunc(Py) div GRID_CELL;
+  if Cx < 0 then Cx := 0 else if Cx >= GRID_DIM then Cx := GRID_DIM - 1;
+  if Cy < 0 then Cy := 0 else if Cy >= GRID_DIM then Cy := GRID_DIM - 1;
+
+  StateCount := 0;
+  FarTick := (Tick and 3) = 0;
+
+  for Gy := Cy - 3 to Cy + 3 do
+  begin
+    if (Gy < 0) or (Gy >= GRID_DIM) then Continue;
+    for Gx := Cx - 3 to Cx + 3 do
+    begin
+      if (Gx < 0) or (Gx >= GRID_DIM) then Continue;
+      Cell := Gy * GRID_DIM + Gx;
+      K := CellStart[Cell];
+      KEnd := K + CellCounts[Cell];
+      while K + 4 <= KEnd do
+      begin
+        Vdx := VectorLoad(TS4, @GridX[K]) - Vpx;
+        Vdy := VectorLoad(TS4, @GridY[K]) - Vpy;
+        Vd2 := Vdx * Vdx + Vdy * Vdy;
+        Mask := VectorMask(Vd2 <= VKeepSq);
+        if Mask <> 0 then
+        begin
+          for Lane := 0 to 3 do
+          begin
+            if (Mask and (Cardinal(1) shl Lane)) <> 0 then
+              AddVisibleNeighbor(Slot, GridSlot[K + Lane], GridX[K + Lane], GridY[K + Lane],
+                GridId[K + Lane], GridFlags[K + Lane], Vd2[Lane + 1], FarTick, W, StateCount);
+          end;
+        end;
+        Inc(K, 4);
+      end;
+      while K < KEnd do
+      begin
+        Ox := GridX[K];
+        Oy := GridY[K];
+        Dx := Ox - Px;
+        Dy := Oy - Py;
+        DistSq := Dx * Dx + Dy * Dy;
+        if DistSq <= Single(AOI_KEEP_SQ) then
+          AddVisibleNeighbor(Slot, GridSlot[K], Ox, Oy, GridId[K], GridFlags[K], DistSq, FarTick, W, StateCount);
+        Inc(K);
+      end;
+    end;
+  end;
+
+  FinishVisibilityAndSend(Slot, StateCount, W);
+end;
+
+[Target('avx2')]
+procedure ProcessVisibilityAndSend8(Slot: Integer; var W: TWorkerScratch);
+var
+  I, Cx, Cy, Gx, Gy, Cell, K, KEnd, Lane, Other, StateCount: Integer;
+  Px, Py, Ox, Oy, Dx, Dy, DistSq: Single;
+  Px8, Py8, Keep8: array[0..7] of Single;
+  Vpx, Vpy, VKeepSq, Vdx, Vdy, Vd2: TS8;
+  Mask: Cardinal;
+  FarTick: Boolean;
+begin
+  Inc(W.CurStamp);
+  if W.CurStamp = 0 then
+  begin
+    FillChar(W.InViewStamp[0], Length(W.InViewStamp) * SizeOf(UInt32), 0);
+    FillChar(W.KeepStamp[0], Length(W.KeepStamp) * SizeOf(UInt32), 0);
+    W.CurStamp := 1;
+  end;
+
+  for I := 0 to Players[Slot].VisCount - 1 do
+  begin
+    Other := Players[Slot].VisSlots[I];
+    if Players[Other].Active and Players[Other].Welcomed and (Players[Other].PlayerId = Players[Slot].VisIds[I]) then
+      W.InViewStamp[Other] := W.CurStamp;
+  end;
+
+  Px := PosX[Slot];
+  Py := PosY[Slot];
+  for I := 0 to 7 do
+  begin
+    Px8[I] := Px;
+    Py8[I] := Py;
+    Keep8[I] := Single(AOI_KEEP_SQ);
+  end;
+  Vpx := VectorLoad(TS8, @Px8[0]);
+  Vpy := VectorLoad(TS8, @Py8[0]);
+  VKeepSq := VectorLoad(TS8, @Keep8[0]);
+
+  Cx := Trunc(Px) div GRID_CELL;
+  Cy := Trunc(Py) div GRID_CELL;
+  if Cx < 0 then Cx := 0 else if Cx >= GRID_DIM then Cx := GRID_DIM - 1;
+  if Cy < 0 then Cy := 0 else if Cy >= GRID_DIM then Cy := GRID_DIM - 1;
+
+  StateCount := 0;
+  FarTick := (Tick and 3) = 0;
+
+  for Gy := Cy - 3 to Cy + 3 do
+  begin
+    if (Gy < 0) or (Gy >= GRID_DIM) then Continue;
+    for Gx := Cx - 3 to Cx + 3 do
+    begin
+      if (Gx < 0) or (Gx >= GRID_DIM) then Continue;
+      Cell := Gy * GRID_DIM + Gx;
+      K := CellStart[Cell];
+      KEnd := K + CellCounts[Cell];
+      while K + 8 <= KEnd do
+      begin
+        Vdx := VectorLoad(TS8, @GridX[K]) - Vpx;
+        Vdy := VectorLoad(TS8, @GridY[K]) - Vpy;
+        Vd2 := Vdx * Vdx + Vdy * Vdy;
+        Mask := VectorMask(Vd2 <= VKeepSq);
+        if Mask <> 0 then
+        begin
+          for Lane := 0 to 7 do
+          begin
+            if (Mask and (Cardinal(1) shl Lane)) <> 0 then
+              AddVisibleNeighbor(Slot, GridSlot[K + Lane], GridX[K + Lane], GridY[K + Lane],
+                GridId[K + Lane], GridFlags[K + Lane], Vd2[Lane + 1], FarTick, W, StateCount);
+          end;
+        end;
+        Inc(K, 8);
+      end;
+      while K < KEnd do
+      begin
+        Ox := GridX[K];
+        Oy := GridY[K];
+        Dx := Ox - Px;
+        Dy := Oy - Py;
+        DistSq := Dx * Dx + Dy * Dy;
+        if DistSq <= Single(AOI_KEEP_SQ) then
+          AddVisibleNeighbor(Slot, GridSlot[K], Ox, Oy, GridId[K], GridFlags[K], DistSq, FarTick, W, StateCount);
+        Inc(K);
+      end;
+    end;
+  end;
+
+  FinishVisibilityAndSend(Slot, StateCount, W);
+end;
+
 function WorkerLoop(Arg: Pointer): Pointer; cdecl;
 var
   WId: Integer;
@@ -1553,10 +1720,21 @@ begin
       c_pthread_mutex_unlock(@WorkMutex[0]);
 
       if BatchEnd < 0 then Break;
-      for I := BatchStart to BatchEnd do
+      if UseAvx2 then
       begin
-        if Players[I].Active and Players[I].Welcomed then
-          ProcessVisibilityAndSend(I, WorkerScratch[WId]);
+        for I := BatchStart to BatchEnd do
+        begin
+          if Players[I].Active and Players[I].Welcomed then
+            ProcessVisibilityAndSend8(I, WorkerScratch[WId]);
+        end;
+      end
+      else
+      begin
+        for I := BatchStart to BatchEnd do
+        begin
+          if Players[I].Active and Players[I].Welcomed then
+            ProcessVisibilityAndSend4(I, WorkerScratch[WId]);
+        end;
       end;
     end;
 
@@ -1666,6 +1844,99 @@ begin
   end;
 end;
 
+procedure StepMovementVec4(Count: Integer);
+var
+  I, J: Integer;
+  S5, S0, SMax: array[0..3] of Single;
+  V5, V0, VMax, Vx, Vy: TS4;
+  Tx, Ty: Single;
+begin
+  for J := 0 to 3 do
+  begin
+    S5[J] := Single(MOVE_SPEED);
+    S0[J] := 0.0;
+    SMax[J] := Single(WORLD_SIZE);
+  end;
+  V5 := VectorLoad(TS4, @S5[0]);
+  V0 := VectorLoad(TS4, @S0[0]);
+  VMax := VectorLoad(TS4, @SMax[0]);
+
+  I := 0;
+  while I + 4 <= Count do
+  begin
+    Vx := VectorLoad(TS4, @PosX[I]) + V5 * VectorLoad(TS4, @NormDx[I]);
+    Vy := VectorLoad(TS4, @PosY[I]) + V5 * VectorLoad(TS4, @NormDy[I]);
+    VectorStore(@PosX[I], Vx);
+    VectorStore(@PosY[I], Vy);
+    if (VectorMask((Vx < V0) or (Vx > VMax)) <> 0) or (VectorMask((Vy < V0) or (Vy > VMax)) <> 0) then
+    begin
+      for J := 0 to 3 do
+      begin
+        if PosX[I + J] < 0.0 then PosX[I + J] := 0.0 else if PosX[I + J] > Single(WORLD_SIZE) then PosX[I + J] := Single(WORLD_SIZE);
+        if PosY[I + J] < 0.0 then PosY[I + J] := 0.0 else if PosY[I + J] > Single(WORLD_SIZE) then PosY[I + J] := Single(WORLD_SIZE);
+      end;
+    end;
+    Inc(I, 4);
+  end;
+  while I < Count do
+  begin
+    Tx := PosX[I] + Single(MOVE_SPEED) * NormDx[I];
+    Ty := PosY[I] + Single(MOVE_SPEED) * NormDy[I];
+    if Tx < 0.0 then Tx := 0.0 else if Tx > Single(WORLD_SIZE) then Tx := Single(WORLD_SIZE);
+    if Ty < 0.0 then Ty := 0.0 else if Ty > Single(WORLD_SIZE) then Ty := Single(WORLD_SIZE);
+    PosX[I] := Tx;
+    PosY[I] := Ty;
+    Inc(I);
+  end;
+end;
+
+[Target('avx2')]
+procedure StepMovementVec8(Count: Integer);
+var
+  I, J: Integer;
+  S5, S0, SMax: array[0..7] of Single;
+  V5, V0, VMax, Vx, Vy: TS8;
+  Tx, Ty: Single;
+begin
+  for J := 0 to 7 do
+  begin
+    S5[J] := Single(MOVE_SPEED);
+    S0[J] := 0.0;
+    SMax[J] := Single(WORLD_SIZE);
+  end;
+  V5 := VectorLoad(TS8, @S5[0]);
+  V0 := VectorLoad(TS8, @S0[0]);
+  VMax := VectorLoad(TS8, @SMax[0]);
+
+  I := 0;
+  while I + 8 <= Count do
+  begin
+    Vx := VectorLoad(TS8, @PosX[I]) + V5 * VectorLoad(TS8, @NormDx[I]);
+    Vy := VectorLoad(TS8, @PosY[I]) + V5 * VectorLoad(TS8, @NormDy[I]);
+    VectorStore(@PosX[I], Vx);
+    VectorStore(@PosY[I], Vy);
+    if (VectorMask((Vx < V0) or (Vx > VMax)) <> 0) or (VectorMask((Vy < V0) or (Vy > VMax)) <> 0) then
+    begin
+      for J := 0 to 7 do
+      begin
+        if PosX[I + J] < 0.0 then PosX[I + J] := 0.0 else if PosX[I + J] > Single(WORLD_SIZE) then PosX[I + J] := Single(WORLD_SIZE);
+        if PosY[I + J] < 0.0 then PosY[I + J] := 0.0 else if PosY[I + J] > Single(WORLD_SIZE) then PosY[I + J] := Single(WORLD_SIZE);
+      end;
+    end;
+    Inc(I, 8);
+  end;
+  while I < Count do
+  begin
+    Tx := PosX[I] + Single(MOVE_SPEED) * NormDx[I];
+    Ty := PosY[I] + Single(MOVE_SPEED) * NormDy[I];
+    if Tx < 0.0 then Tx := 0.0 else if Tx > Single(WORLD_SIZE) then Tx := Single(WORLD_SIZE);
+    if Ty < 0.0 then Ty := 0.0 else if Ty > Single(WORLD_SIZE) then Ty := Single(WORLD_SIZE);
+    PosX[I] := Tx;
+    PosY[I] := Ty;
+    Inc(I);
+  end;
+end;
+
 procedure RunServer(const Cfg: TServerConfig);
 var
   I, BufSz: Integer;
@@ -1722,12 +1993,15 @@ begin
       end;
     end;
 
-    { 4. Move all welcomed players & update pulse flash }
-    for I := 0 to MaxSlotUsed do
+    { 4. Vectorized movement & pulse flash update }
+    if MaxSlotUsed >= 0 then
     begin
-      if Players[I].Active and Players[I].Welcomed then
+      if UseAvx2 then
+        StepMovementVec8(MaxSlotUsed + 1)
+      else
+        StepMovementVec4(MaxSlotUsed + 1);
+      for I := 0 to MaxSlotUsed do
       begin
-        StepOpenWorld(Players[I].X, Players[I].Y, Players[I].Dx, Players[I].Dy);
         if Players[I].PulseFlashTicks > 0 then
         begin
           Dec(Players[I].PulseFlashTicks);
