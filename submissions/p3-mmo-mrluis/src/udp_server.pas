@@ -26,7 +26,9 @@ const
 
   MAX_PLAYERS_CAP = 32768;
   MAX_WORKERS     = 16;
-  WORK_BATCH_SIZE = 64;
+  MAX_PORTS       = 16;
+  TX_BATCH        = 64;
+  WORK_BATCH_SIZE = 16;
   RESEND_TICKS    = 5;
   IDLE_TIMEOUT_MS = 5000;
   MAX_REL_QUEUE   = 512;
@@ -204,6 +206,13 @@ type
     StateScratch: array of TStateRec;
     LeaveScratch: array of UInt32;
     OutDgrams: array of TByteBuf;
+{$IFDEF LINUX}
+    TxCounts: array[0..MAX_PORTS - 1] of Integer;
+    TxBufs: array[0..MAX_PORTS - 1, 0..TX_BATCH - 1] of TByteBuf;
+    TxPeers: array[0..MAX_PORTS - 1, 0..TX_BATCH - 1] of TSockAddrIn;
+    TxIovs: array[0..MAX_PORTS - 1, 0..TX_BATCH - 1] of TIovec;
+    TxMsgs: array[0..MAX_PORTS - 1, 0..TX_BATCH - 1] of TMmsghdr;
+{$ENDIF}
   end;
 
   TRxPacket = record
@@ -1273,9 +1282,7 @@ var
   P: PByte;
   MsgLen: Word;
 {$IFDEF LINUX}
-  Iovs: array[0..63] of TIovec;
-  Msgs: array[0..63] of TMmsghdr;
-  Sent, BatchCount, BaseIdx: Integer;
+  SIdx, C: Integer;
 {$ENDIF}
 
   procedure StartDgram;
@@ -1381,27 +1388,38 @@ begin
 
   { 4. Patch seg/nseg and send }
 {$IFDEF LINUX}
-  BaseIdx := 0;
-  while BaseIdx < NumDgrams do
+  SIdx := Players[Slot].SockIdx;
+  if SIdx >= MAX_PORTS then
   begin
-    BatchCount := NumDgrams - BaseIdx;
-    if BatchCount > 64 then BatchCount := 64;
-    for DgramIdx := 0 to BatchCount - 1 do
+    for DgramIdx := 0 to NumDgrams - 1 do
     begin
-      Idx := BaseIdx + DgramIdx;
-      W.OutDgrams[Idx].Data[17] := Byte(Idx);
-      W.OutDgrams[Idx].Data[18] := Byte(NumDgrams);
-      Iovs[DgramIdx].iov_base := @W.OutDgrams[Idx].Data[0];
-      Iovs[DgramIdx].iov_len := UInt64(W.OutDgrams[Idx].Len);
-      FillChar(Msgs[DgramIdx], SizeOf(TMmsghdr), 0);
-      Msgs[DgramIdx].msg_hdr.msg_name := @Players[Slot].Peer;
-      Msgs[DgramIdx].msg_hdr.msg_namelen := SizeOf(TSockAddrIn);
-      Msgs[DgramIdx].msg_hdr.msg_iov := @Iovs[DgramIdx];
-      Msgs[DgramIdx].msg_hdr.msg_iovlen := 1;
+      W.OutDgrams[DgramIdx].Data[17] := Byte(DgramIdx);
+      W.OutDgrams[DgramIdx].Data[18] := Byte(NumDgrams);
+      c_sendto(Sockets[SIdx], @W.OutDgrams[DgramIdx].Data[0],
+        W.OutDgrams[DgramIdx].Len, 0, @Players[Slot].Peer, SizeOf(TSockAddrIn));
     end;
-    Sent := c_sendmmsg(Sockets[Players[Slot].SockIdx], @Msgs[0], LongWord(BatchCount), 0);
-    if Sent < 0 then Break;
-    Inc(BaseIdx, BatchCount);
+    Exit;
+  end;
+  for DgramIdx := 0 to NumDgrams - 1 do
+  begin
+    W.OutDgrams[DgramIdx].Data[17] := Byte(DgramIdx);
+    W.OutDgrams[DgramIdx].Data[18] := Byte(NumDgrams);
+    if W.TxCounts[SIdx] >= TX_BATCH then
+    begin
+      c_sendmmsg(Sockets[SIdx], @W.TxMsgs[SIdx, 0], LongWord(W.TxCounts[SIdx]), 0);
+      W.TxCounts[SIdx] := 0;
+    end;
+    C := W.TxCounts[SIdx];
+    Move(W.OutDgrams[DgramIdx].Data[0], W.TxBufs[SIdx, C].Data[0], W.OutDgrams[DgramIdx].Len);
+    W.TxPeers[SIdx, C] := Players[Slot].Peer;
+    W.TxIovs[SIdx, C].iov_base := @W.TxBufs[SIdx, C].Data[0];
+    W.TxIovs[SIdx, C].iov_len := UInt64(W.OutDgrams[DgramIdx].Len);
+    FillChar(W.TxMsgs[SIdx, C], SizeOf(TMmsghdr), 0);
+    W.TxMsgs[SIdx, C].msg_hdr.msg_name := @W.TxPeers[SIdx, C];
+    W.TxMsgs[SIdx, C].msg_hdr.msg_namelen := SizeOf(TSockAddrIn);
+    W.TxMsgs[SIdx, C].msg_hdr.msg_iov := @W.TxIovs[SIdx, C];
+    W.TxMsgs[SIdx, C].msg_hdr.msg_iovlen := 1;
+    Inc(W.TxCounts[SIdx]);
   end;
 {$ELSE}
   for DgramIdx := 0 to NumDgrams - 1 do
@@ -1737,6 +1755,17 @@ begin
         end;
       end;
     end;
+
+{$IFDEF LINUX}
+    for I := 0 to High(Sockets) do
+    begin
+      if (I < MAX_PORTS) and (WorkerScratch[WId].TxCounts[I] > 0) then
+      begin
+        c_sendmmsg(Sockets[I], @WorkerScratch[WId].TxMsgs[I, 0], LongWord(WorkerScratch[WId].TxCounts[I]), 0);
+        WorkerScratch[WId].TxCounts[I] := 0;
+      end;
+    end;
+{$ENDIF}
 
     c_pthread_mutex_lock(@WorkMutex[0]);
     Inc(WorkersDone);
