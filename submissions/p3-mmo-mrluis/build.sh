@@ -25,4 +25,8 @@ if [ -n "$RTL_DIR" ]; then
   RTL_ARGS=(-I"$RTL_DIR")
 fi
 
-"$P3_BIN" --mode=objfpc -O3 "${RTL_ARGS[@]}" -I"$HERE/src" "$HERE/src/main.pas" -o "$HERE/bin/p3-mmo"
+# p3 keeps range and overflow checks on even at -O3; turn them off for the
+# release build. build.sh runs on the scoring box, so tuning for the host CPU
+# is safe (override with P3_MCPU=generic when building elsewhere).
+"$P3_BIN" --mode=objfpc -O3 --fno-range-checks --fno-overflow-checks \
+  --mcpu="${P3_MCPU:-native}" "${RTL_ARGS[@]}" -I"$HERE/src" "$HERE/src/main.pas" -o "$HERE/bin/p3-mmo"

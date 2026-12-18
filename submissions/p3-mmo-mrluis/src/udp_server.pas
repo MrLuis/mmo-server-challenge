@@ -146,6 +146,8 @@ const
   SO_RCVBUF  = {$IFDEF DARWIN}$1002{$ELSE}8{$ENDIF};
 {$IFDEF LINUX}
   EINTR           = 4;
+  EAGAIN          = 11;
+  POLLOUT         = 4;
   IPPROTO_IP      = 0;
   IP_MTU_DISCOVER = 10;
   IP_PMTUDISC_DO  = 2;
@@ -271,6 +273,10 @@ var
 
   { SoA movement & flat counting-sort spatial grid }
   UseAvx2: Boolean = False;
+{$IFDEF LINUX}
+  { Set once by a worker if the kernel rejects UDP_SEGMENT; never cleared }
+  GsoDisabled: Boolean = False;
+{$ENDIF}
   LeaderboardPending: Boolean = False;
   LeaderboardLen: Integer = 0;
   LeaderboardBuf: array[0..255] of Byte;
@@ -669,6 +675,16 @@ begin
     Players[Slot].Flags := Tier;
 end;
 
+{ True if grid entry K (built last tick) still refers to the same welcomed
+  player. Between ticks a slot can be freed or reused by a new, unwelcomed one. }
+function GridEntryLive(K: Integer): Boolean; inline;
+var
+  O: Integer;
+begin
+  O := GridSlot[K];
+  Result := Players[O].Active and Players[O].Welcomed and (Players[O].PlayerId = GridId[K]);
+end;
+
 procedure HandleClientFrame(Slot: Integer; Op: Byte; Payload: PByte; PayloadLen: Integer);
 var
   NameLen, I, Cx, Cy, Gx, Gy, Other, Hits: Integer;
@@ -829,7 +845,7 @@ begin
             I := Gy * GRID_DIM + Gx;
             for Other := CellStart[I] to CellStart[I] + CellCounts[I] - 1 do
             begin
-              if GridSlot[Other] <> Slot then
+              if (GridSlot[Other] <> Slot) and GridEntryLive(Other) then
               begin
                 Ox := GridX[Other] - Px;
                 Oy := GridY[Other] - Py;
@@ -867,7 +883,7 @@ begin
             I := Gy * GRID_DIM + Gx;
             for Other := CellStart[I] to CellStart[I] + CellCounts[I] - 1 do
             begin
-              if GridSlot[Other] <> Slot then
+              if (GridSlot[Other] <> Slot) and GridEntryLive(Other) then
               begin
                 Ox := GridX[Other] - Px;
                 Oy := GridY[Other] - Py;
@@ -899,7 +915,7 @@ begin
             I := Gy * GRID_DIM + Gx;
             for Other := CellStart[I] to CellStart[I] + CellCounts[I] - 1 do
             begin
-              if GridSlot[Other] <> Slot then
+              if (GridSlot[Other] <> Slot) and GridEntryLive(Other) then
               begin
                 Ox := GridX[Other] - Px;
                 Oy := GridY[Other] - Py;
@@ -1183,7 +1199,8 @@ begin
             begin
               SessId := ReadU32(@Pkt^.Data[0], 1);
               Slot := SessMapGet(SessId);
-              if (Slot >= 0) and (Players[Slot].SockIdx = SockIdx) then
+              if (Slot >= 0) and (Players[Slot].SockIdx = SockIdx) and
+                 (Players[Slot].Peer.addr = Peer.addr) and (Players[Slot].Peer.port = Peer.port) then
               begin
                 Players[Slot].LastHeardMs := Now;
                 Ack := ReadU32(@Pkt^.Data[0], 5);
@@ -1248,13 +1265,17 @@ begin
                     Progress := False;
                     for Pos := 0 to High(Players[Slot].OooIn) do
                     begin
-                      if Players[Slot].OooIn[Pos].Valid and (Players[Slot].OooIn[Pos].Seq = Players[Slot].AckToSend) then
+                      if not Players[Slot].OooIn[Pos].Valid then Continue;
+                      if Players[Slot].OooIn[Pos].Seq = Players[Slot].AckToSend then
                       begin
                         Players[Slot].OooIn[Pos].Valid := False;
                         ProcessReliableBody(Slot, @Players[Slot].OooIn[Pos].Data[0], Integer(Players[Slot].OooIn[Pos].Len));
                         Inc(Players[Slot].AckToSend);
                         Progress := True;
-                      end;
+                      end
+                      else if Players[Slot].OooIn[Pos].Seq < Players[Slot].AckToSend then
+                        { Already delivered in order by a later resend: free the slot }
+                        Players[Slot].OooIn[Pos].Valid := False;
                     end;
                   until (not Progress) or Players[Slot].DropRequested;
                 end;
@@ -1290,7 +1311,8 @@ begin
             begin
               SessId := ReadU32(@Pkt^.Data[0], 1);
               Slot := SessMapGet(SessId);
-              if (Slot >= 0) and (Players[Slot].SockIdx = SockIdx) then
+              if (Slot >= 0) and (Players[Slot].SockIdx = SockIdx) and
+                 (Players[Slot].Peer.addr = Peer.addr) and (Players[Slot].Peer.port = Peer.port) then
                 FreePlayerSlot(Slot);
             end;
           end;
@@ -1395,22 +1417,65 @@ begin
 end;
 
 {$IFDEF LINUX}
+{ Send one GSO message as individual datagrams (fallback when the kernel
+  refuses UDP_SEGMENT). Segments are DGRAM_MAX bytes, the last one shorter. }
+procedure SendMsgUnsegmented(SIdx, C: Integer; var W: TWorkerScratch);
+var
+  Off, Total, Len: Integer;
+begin
+  Total := Integer(W.TxIovs[SIdx, C].iov_len);
+  Off := 0;
+  while Off < Total do
+  begin
+    Len := Total - Off;
+    if Len > DGRAM_MAX then Len := DGRAM_MAX;
+    c_sendto(Sockets[SIdx], @W.TxBufs[SIdx, C][Off], Len, 0,
+      @W.TxPeers[SIdx, C], SizeOf(TSockAddrIn));
+    Inc(Off, Len);
+  end;
+end;
+
 procedure FlushTxBatch(SIdx: Integer; var W: TWorkerScratch);
 var
-  Done, Total, R: Integer;
+  Done, Total, R, Err, Retries: Integer;
+  Pfd: TPollFd;
 begin
   Total := W.TxCounts[SIdx];
   Done := 0;
+  Retries := 0;
   while Done < Total do
   begin
     R := c_sendmmsg(Sockets[SIdx], @W.TxMsgs[SIdx, Done], LongWord(Total - Done), 0);
-    if R <= 0 then
+    if R > 0 then
     begin
-      if c_errno_location^ = EINTR then
-        Continue;
-      Break;
+      Inc(Done, R);
+      Retries := 0;
+      Continue;
     end;
-    Inc(Done, R);
+    Err := c_errno_location^;
+    if Err = EINTR then
+      Continue;
+    if Err = EAGAIN then
+    begin
+      { Send buffer full: wait briefly for room, then give up on the rest }
+      if Retries >= 4 then Break;
+      Inc(Retries);
+      Pfd.fd := Sockets[SIdx];
+      Pfd.events := POLLOUT;
+      Pfd.revents := 0;
+      c_poll(@Pfd, 1, 2);
+      Continue;
+    end;
+    { The kernel refused message Done (sendmmsg fails only on the first one).
+      If it was a GSO message, stop using GSO and send it datagram by datagram;
+      otherwise skip it. Either way, keep going with the rest of the batch. }
+    if W.TxMsgs[SIdx, Done].msg_hdr.msg_controllen <> 0 then
+    begin
+      GsoDisabled := True;
+      SendMsgUnsegmented(SIdx, Done, W);
+    end;
+    Inc(Done);
+    Retries := 0;
   end;
   W.TxCounts[SIdx] := 0;
 end;
@@ -1552,6 +1617,7 @@ begin
   begin
     SliceN := NumDgrams - SliceStart;
     if SliceN > 64 then SliceN := 64;
+    if GsoDisabled then SliceN := 1;
     TotalBytes := (SliceN - 1) * DGRAM_MAX + W.OutDgrams[SliceStart + SliceN - 1].Len;
     if W.TxCounts[SIdx] >= TX_BATCH then
       FlushTxBatch(SIdx, W);
@@ -1597,7 +1663,7 @@ begin
 end;
 
 procedure AddVisibleNeighbor(Slot, Other: Integer; Ox, Oy: Single; OId: UInt32; OFlags: Byte;
-  DistSq: Single; FarTick: Boolean; var W: TWorkerScratch; var StateCount: Integer); inline;
+  DistSq: Single; TickPhase: Cardinal; var W: TWorkerScratch; var StateCount: Integer); inline;
 var
   I, NewCap, FLen: Integer;
   RelPtr: PByte;
@@ -1606,7 +1672,9 @@ begin
   if W.InViewStamp[Other] = W.CurStamp then
   begin
     W.KeepStamp[Other] := W.CurStamp;
-    if (DistSq <= Single(NEAR_RADIUS_SQ)) or FarTick then
+    { Far records (50-155 units) go out every 4th tick, phased by the observed
+      player's id so each tick carries a quarter of them instead of all on one }
+    if (DistSq <= Single(NEAR_RADIUS_SQ)) or (((TickPhase + (OId and 3)) and 3) = 0) then
     begin
       if StateCount >= Length(W.StateScratch) then
         SetLength(W.StateScratch, Length(W.StateScratch) * 2);
@@ -1657,7 +1725,10 @@ begin
   for I := 0 to Players[Slot].VisCount - 1 do
   begin
     Other := Players[Slot].VisSlots[I];
-    if W.KeepStamp[Other] = W.CurStamp then
+    { The id check drops an entry whose slot was reused by another player:
+      the new occupant sets KeepStamp for the slot, not for the old id. }
+    if (W.KeepStamp[Other] = W.CurStamp) and
+       (Players[Other].PlayerId = Players[Slot].VisIds[I]) then
     begin
       Players[Slot].VisSlots[WriteIdx] := Other;
       Players[Slot].VisIds[WriteIdx] := Players[Slot].VisIds[I];
@@ -1701,20 +1772,22 @@ end;
 
 procedure ProcessVisibilityAndSend4(Slot: Integer; var W: TWorkerScratch);
 var
-  I, Cx, Cy, Gx, Gy, Cell, K, KEnd, Lane, Other, StateCount: Integer;
-  Px, Py, Ox, Oy, Dx, Dy, DistSq: Single;
+  I, Cx0, Cx1, Cy0, Cy1, Gx, Gy, Cell, K, KEnd, Lane, Other, StateCount: Integer;
+  Px, Py, Ox, Oy, Dx, Dy, DistSq, Ex, Ey, EySq: Single;
   Px4, Py4, Keep4: array[0..3] of Single;
   Vpx, Vpy, VKeepSq, Vdx, Vdy, Vd2: TS4;
   Mask: Cardinal;
-  FarTick: Boolean;
+  TickPhase: Cardinal;
 begin
-  Inc(W.CurStamp);
-  if W.CurStamp = 0 then
+  { Reset before the counter would wrap: overflow checks are on by default in p3 }
+  if W.CurStamp = $FFFFFFFF then
   begin
     FillChar(W.InViewStamp[0], Length(W.InViewStamp) * SizeOf(UInt32), 0);
     FillChar(W.KeepStamp[0], Length(W.KeepStamp) * SizeOf(UInt32), 0);
     W.CurStamp := 1;
-  end;
+  end
+  else
+    Inc(W.CurStamp);
 
   for I := 0 to Players[Slot].VisCount - 1 do
   begin
@@ -1735,20 +1808,39 @@ begin
   Vpy := VectorLoad(TS4, @Py4[0]);
   VKeepSq := VectorLoad(TS4, @Keep4[0]);
 
-  Cx := Trunc(Px) div GRID_CELL;
-  Cy := Trunc(Py) div GRID_CELL;
-  if Cx < 0 then Cx := 0 else if Cx >= GRID_DIM then Cx := GRID_DIM - 1;
-  if Cy < 0 then Cy := 0 else if Cy >= GRID_DIM then Cy := GRID_DIM - 1;
+  { Cells overlapping [P - AOI_KEEP, P + AOI_KEEP] on each axis, so the
+  150/155 hysteresis holds on every side, not just the high one }
+  Cx0 := Trunc(Px - Single(AOI_KEEP)) div GRID_CELL;
+  Cx1 := Trunc(Px + Single(AOI_KEEP)) div GRID_CELL;
+  Cy0 := Trunc(Py - Single(AOI_KEEP)) div GRID_CELL;
+  Cy1 := Trunc(Py + Single(AOI_KEEP)) div GRID_CELL;
+  if Cx0 < 0 then Cx0 := 0;
+  if Cy0 < 0 then Cy0 := 0;
+  if Cx1 >= GRID_DIM then Cx1 := GRID_DIM - 1;
+  if Cy1 >= GRID_DIM then Cy1 := GRID_DIM - 1;
 
   StateCount := 0;
-  FarTick := (Tick and 3) = 0;
+  TickPhase := Tick and 3;
 
-  for Gy := Cy - 3 to Cy + 3 do
+  for Gy := Cy0 to Cy1 do
   begin
-    if (Gy < 0) or (Gy >= GRID_DIM) then Continue;
-    for Gx := Cx - 3 to Cx + 3 do
+    Ey := Single(Gy * GRID_CELL) - Py;
+    if Ey < 0.0 then
     begin
-      if (Gx < 0) or (Gx >= GRID_DIM) then Continue;
+      Ey := Py - Single((Gy + 1) * GRID_CELL);
+      if Ey < 0.0 then Ey := 0.0;
+    end;
+    EySq := Ey * Ey;
+    for Gx := Cx0 to Cx1 do
+    begin
+      { Skip cells whose nearest point is beyond AOI_KEEP (the corners) }
+      Ex := Single(Gx * GRID_CELL) - Px;
+      if Ex < 0.0 then
+      begin
+        Ex := Px - Single((Gx + 1) * GRID_CELL);
+        if Ex < 0.0 then Ex := 0.0;
+      end;
+      if Ex * Ex + EySq > Single(AOI_KEEP_SQ) then Continue;
       Cell := Gy * GRID_DIM + Gx;
       K := CellStart[Cell];
       KEnd := K + CellCounts[Cell];
@@ -1764,7 +1856,7 @@ begin
           begin
             if (Mask and (Cardinal(1) shl Lane)) <> 0 then
               AddVisibleNeighbor(Slot, GridSlot[K + Lane], GridX[K + Lane], GridY[K + Lane],
-                GridId[K + Lane], GridFlags[K + Lane], Vd2[Lane + 1], FarTick, W, StateCount);
+                GridId[K + Lane], GridFlags[K + Lane], Vd2[Lane + 1], TickPhase, W, StateCount);
           end;
         end;
         Inc(K, 4);
@@ -1777,7 +1869,7 @@ begin
         Dy := Oy - Py;
         DistSq := Dx * Dx + Dy * Dy;
         if DistSq <= Single(AOI_KEEP_SQ) then
-          AddVisibleNeighbor(Slot, GridSlot[K], Ox, Oy, GridId[K], GridFlags[K], DistSq, FarTick, W, StateCount);
+          AddVisibleNeighbor(Slot, GridSlot[K], Ox, Oy, GridId[K], GridFlags[K], DistSq, TickPhase, W, StateCount);
         Inc(K);
       end;
     end;
@@ -1789,20 +1881,22 @@ end;
 [Target('avx2')]
 procedure ProcessVisibilityAndSend8(Slot: Integer; var W: TWorkerScratch);
 var
-  I, Cx, Cy, Gx, Gy, Cell, K, KEnd, Lane, Other, StateCount: Integer;
-  Px, Py, Ox, Oy, Dx, Dy, DistSq: Single;
+  I, Cx0, Cx1, Cy0, Cy1, Gx, Gy, Cell, K, KEnd, Lane, Other, StateCount: Integer;
+  Px, Py, Ox, Oy, Dx, Dy, DistSq, Ex, Ey, EySq: Single;
   Px8, Py8, Keep8: array[0..7] of Single;
   Vpx, Vpy, VKeepSq, Vdx, Vdy, Vd2: TS8;
   Mask: Cardinal;
-  FarTick: Boolean;
+  TickPhase: Cardinal;
 begin
-  Inc(W.CurStamp);
-  if W.CurStamp = 0 then
+  { Reset before the counter would wrap: overflow checks are on by default in p3 }
+  if W.CurStamp = $FFFFFFFF then
   begin
     FillChar(W.InViewStamp[0], Length(W.InViewStamp) * SizeOf(UInt32), 0);
     FillChar(W.KeepStamp[0], Length(W.KeepStamp) * SizeOf(UInt32), 0);
     W.CurStamp := 1;
-  end;
+  end
+  else
+    Inc(W.CurStamp);
 
   for I := 0 to Players[Slot].VisCount - 1 do
   begin
@@ -1823,20 +1917,39 @@ begin
   Vpy := VectorLoad(TS8, @Py8[0]);
   VKeepSq := VectorLoad(TS8, @Keep8[0]);
 
-  Cx := Trunc(Px) div GRID_CELL;
-  Cy := Trunc(Py) div GRID_CELL;
-  if Cx < 0 then Cx := 0 else if Cx >= GRID_DIM then Cx := GRID_DIM - 1;
-  if Cy < 0 then Cy := 0 else if Cy >= GRID_DIM then Cy := GRID_DIM - 1;
+  { Cells overlapping [P - AOI_KEEP, P + AOI_KEEP] on each axis, so the
+  150/155 hysteresis holds on every side, not just the high one }
+  Cx0 := Trunc(Px - Single(AOI_KEEP)) div GRID_CELL;
+  Cx1 := Trunc(Px + Single(AOI_KEEP)) div GRID_CELL;
+  Cy0 := Trunc(Py - Single(AOI_KEEP)) div GRID_CELL;
+  Cy1 := Trunc(Py + Single(AOI_KEEP)) div GRID_CELL;
+  if Cx0 < 0 then Cx0 := 0;
+  if Cy0 < 0 then Cy0 := 0;
+  if Cx1 >= GRID_DIM then Cx1 := GRID_DIM - 1;
+  if Cy1 >= GRID_DIM then Cy1 := GRID_DIM - 1;
 
   StateCount := 0;
-  FarTick := (Tick and 3) = 0;
+  TickPhase := Tick and 3;
 
-  for Gy := Cy - 3 to Cy + 3 do
+  for Gy := Cy0 to Cy1 do
   begin
-    if (Gy < 0) or (Gy >= GRID_DIM) then Continue;
-    for Gx := Cx - 3 to Cx + 3 do
+    Ey := Single(Gy * GRID_CELL) - Py;
+    if Ey < 0.0 then
     begin
-      if (Gx < 0) or (Gx >= GRID_DIM) then Continue;
+      Ey := Py - Single((Gy + 1) * GRID_CELL);
+      if Ey < 0.0 then Ey := 0.0;
+    end;
+    EySq := Ey * Ey;
+    for Gx := Cx0 to Cx1 do
+    begin
+      { Skip cells whose nearest point is beyond AOI_KEEP (the corners) }
+      Ex := Single(Gx * GRID_CELL) - Px;
+      if Ex < 0.0 then
+      begin
+        Ex := Px - Single((Gx + 1) * GRID_CELL);
+        if Ex < 0.0 then Ex := 0.0;
+      end;
+      if Ex * Ex + EySq > Single(AOI_KEEP_SQ) then Continue;
       Cell := Gy * GRID_DIM + Gx;
       K := CellStart[Cell];
       KEnd := K + CellCounts[Cell];
@@ -1852,7 +1965,7 @@ begin
           begin
             if (Mask and (Cardinal(1) shl Lane)) <> 0 then
               AddVisibleNeighbor(Slot, GridSlot[K + Lane], GridX[K + Lane], GridY[K + Lane],
-                GridId[K + Lane], GridFlags[K + Lane], Vd2[Lane + 1], FarTick, W, StateCount);
+                GridId[K + Lane], GridFlags[K + Lane], Vd2[Lane + 1], TickPhase, W, StateCount);
           end;
         end;
         Inc(K, 8);
@@ -1865,7 +1978,7 @@ begin
         Dy := Oy - Py;
         DistSq := Dx * Dx + Dy * Dy;
         if DistSq <= Single(AOI_KEEP_SQ) then
-          AddVisibleNeighbor(Slot, GridSlot[K], Ox, Oy, GridId[K], GridFlags[K], DistSq, FarTick, W, StateCount);
+          AddVisibleNeighbor(Slot, GridSlot[K], Ox, Oy, GridId[K], GridFlags[K], DistSq, TickPhase, W, StateCount);
         Inc(K);
       end;
     end;
