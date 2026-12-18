@@ -28,7 +28,7 @@ const
   MAX_WORKERS     = 16;
   MAX_PORTS       = 16;
   TX_BATCH        = 64;
-  WORK_BATCH_SIZE = 16;
+  WORK_UNIT_SIZE  = TX_BATCH; { players of one port per work unit: one full sendmmsg }
   RESEND_TICKS    = 5;
   IDLE_TIMEOUT_MS = 5000;
   MAX_REL_QUEUE   = 512;
@@ -304,8 +304,16 @@ var
   WorkStartCond: TOpaqueSync;
   WorkDoneCond: TOpaqueSync;
   WorkGen: UInt32 = 0;
-  WorkNextSlot: Integer = 0;
-  WorkMaxSlot: Integer = -1;
+  { Work units: the tick's welcomed players grouped by port, in chunks of
+    WORK_UNIT_SIZE, so a worker can send each unit as soon as it is built }
+  PortCounts: array of Integer;
+  PortCursor: array of Integer;
+  WorkSlots: array[0..MAX_PLAYERS_CAP - 1] of Integer;
+  WorkUnitStart: array of Integer;
+  WorkUnitEnd: array of Integer;
+  WorkUnitPort: array of Integer;
+  WorkUnitCount: Integer = 0;
+  WorkNextUnit: Integer = 0;
   WorkersDone: Integer = 0;
 
   CookieSecret: UInt64;
@@ -1323,11 +1331,12 @@ end;
 
 procedure PrepareTickGrid(Now: UInt64; NeedLb: Boolean);
 var
-  I, J, Limit, Cx, Cy, Cell, Acc, K, TopCount, Pos, BodyLen: Integer;
+  I, J, Limit, Cx, Cy, Cell, Acc, K, TopCount, Pos, BodyLen, P: Integer;
   TopSlots: array[0..4] of Integer;
   S: UInt64;
 begin
   FillChar(CellCounts[0], SizeOf(CellCounts), 0);
+  for P := 0 to High(PortCounts) do PortCounts[P] := 0;
   TopCount := 0;
   Limit := MaxSlotUsed;
   for I := 0 to Limit do
@@ -1354,6 +1363,7 @@ begin
         Cell := Cy * GRID_DIM + Cx;
         PlayerCell[I] := Cell;
         Inc(CellCounts[Cell]);
+        Inc(PortCounts[Players[I].SockIdx]);
 
         if NeedLb then
         begin
@@ -1400,6 +1410,13 @@ begin
     Inc(Acc, CellCounts[Cell]);
   end;
 
+  Acc := 0;
+  for P := 0 to High(PortCounts) do
+  begin
+    PortCursor[P] := Acc;
+    Inc(Acc, PortCounts[P]);
+  end;
+
   for I := 0 to MaxSlotUsed do
   begin
     if Players[I].Active and Players[I].Welcomed then
@@ -1412,7 +1429,29 @@ begin
       GridSlot[K] := I;
       GridId[K] := Players[I].PlayerId;
       GridFlags[K] := Players[I].Flags;
+      P := Players[I].SockIdx;
+      WorkSlots[PortCursor[P]] := I;
+      Inc(PortCursor[P]);
     end;
+  end;
+
+  { Cut each port's run of players into work units }
+  WorkUnitCount := 0;
+  Acc := 0;
+  for P := 0 to High(PortCounts) do
+  begin
+    K := Acc;
+    while K < Acc + PortCounts[P] do
+    begin
+      WorkUnitStart[WorkUnitCount] := K;
+      J := K + WORK_UNIT_SIZE - 1;
+      if J > Acc + PortCounts[P] - 1 then J := Acc + PortCounts[P] - 1;
+      WorkUnitEnd[WorkUnitCount] := J;
+      WorkUnitPort[WorkUnitCount] := P;
+      Inc(WorkUnitCount);
+      K := J + 1;
+    end;
+    Inc(Acc, PortCounts[P]);
   end;
 end;
 
@@ -1991,7 +2030,10 @@ function WorkerLoop(Arg: Pointer): Pointer; cdecl;
 var
   WId: Integer;
   MyGen: UInt32;
-  BatchStart, BatchEnd, I: Integer;
+  U, K: Integer;
+{$IFDEF LINUX}
+  P, I: Integer;
+{$ENDIF}
 begin
   WId := PInteger(Arg)^;
   MyGen := 0;
@@ -2006,37 +2048,35 @@ begin
     while True do
     begin
       c_pthread_mutex_lock(@WorkMutex[0]);
-      BatchStart := WorkNextSlot;
-      if BatchStart <= WorkMaxSlot then
-      begin
-        BatchEnd := BatchStart + WORK_BATCH_SIZE - 1;
-        if BatchEnd > WorkMaxSlot then BatchEnd := WorkMaxSlot;
-        WorkNextSlot := BatchEnd + 1;
-      end
+      U := WorkNextUnit;
+      if U < WorkUnitCount then
+        Inc(WorkNextUnit)
       else
-        BatchEnd := -1;
+        U := -1;
       c_pthread_mutex_unlock(@WorkMutex[0]);
 
-      if BatchEnd < 0 then Break;
+      if U < 0 then Break;
+      { Every slot in a unit is welcomed and on the same port (PrepareTickGrid) }
       if UseAvx2 then
       begin
-        for I := BatchStart to BatchEnd do
-        begin
-          if Players[I].Active and Players[I].Welcomed then
-            ProcessVisibilityAndSend8(I, WorkerScratch[WId]);
-        end;
+        for K := WorkUnitStart[U] to WorkUnitEnd[U] do
+          ProcessVisibilityAndSend8(WorkSlots[K], WorkerScratch[WId]);
       end
       else
       begin
-        for I := BatchStart to BatchEnd do
-        begin
-          if Players[I].Active and Players[I].Welcomed then
-            ProcessVisibilityAndSend4(I, WorkerScratch[WId]);
-        end;
+        for K := WorkUnitStart[U] to WorkUnitEnd[U] do
+          ProcessVisibilityAndSend4(WorkSlots[K], WorkerScratch[WId]);
       end;
+{$IFDEF LINUX}
+      { Send the unit now instead of holding it until the worker runs dry }
+      P := WorkUnitPort[U];
+      if (P < MAX_PORTS) and (WorkerScratch[WId].TxCounts[P] > 0) then
+        FlushTxBatch(P, WorkerScratch[WId]);
+{$ENDIF}
     end;
 
 {$IFDEF LINUX}
+    { Safety net: normally empty, every unit flushes its own port }
     for I := 0 to High(Sockets) do
     begin
       if (I < MAX_PORTS) and (WorkerScratch[WId].TxCounts[I] > 0) then
@@ -2060,6 +2100,12 @@ begin
   c_pthread_mutex_init(@WorkMutex[0], nil);
   c_pthread_cond_init(@WorkStartCond[0], nil);
   c_pthread_cond_init(@WorkDoneCond[0], nil);
+  SetLength(PortCounts, Length(Sockets));
+  SetLength(PortCursor, Length(Sockets));
+  I := MAX_PLAYERS_CAP div WORK_UNIT_SIZE + Length(Sockets) + 1;
+  SetLength(WorkUnitStart, I);
+  SetLength(WorkUnitEnd, I);
+  SetLength(WorkUnitPort, I);
   for I := 0 to NumWorkers - 1 do
   begin
     WorkerIds[I] := I;
@@ -2310,8 +2356,7 @@ begin
     if MaxSlotUsed >= 0 then
     begin
       c_pthread_mutex_lock(@WorkMutex[0]);
-      WorkMaxSlot := MaxSlotUsed;
-      WorkNextSlot := 0;
+      WorkNextUnit := 0;
       WorkersDone := 0;
       Inc(WorkGen);
       c_pthread_cond_broadcast(@WorkStartCond[0]);
