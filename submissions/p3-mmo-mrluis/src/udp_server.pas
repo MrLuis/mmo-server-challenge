@@ -97,6 +97,14 @@ type
     msg_len: LongWord;
     msg_pad: LongWord;
   end;
+
+  TCmsgUdpSeg = packed record
+    cmsg_len: UInt64;
+    cmsg_level: LongInt;
+    cmsg_type: LongInt;
+    seg_size: Word;
+    pad: array[0..5] of Byte;
+  end;
 {$ENDIF}
 
 const
@@ -135,6 +143,13 @@ const
   SOL_SOCKET = {$IFDEF DARWIN}$FFFF{$ELSE}1{$ENDIF};
   SO_SNDBUF  = {$IFDEF DARWIN}$1001{$ELSE}7{$ENDIF};
   SO_RCVBUF  = {$IFDEF DARWIN}$1002{$ELSE}8{$ENDIF};
+{$IFDEF LINUX}
+  IPPROTO_IP      = 0;
+  IP_MTU_DISCOVER = 10;
+  IP_PMTUDISC_DO  = 2;
+  SOL_UDP         = 17;
+  UDP_SEGMENT     = 103;
+{$ENDIF}
 
 type
   TS4 = vector[4] of Single;
@@ -145,7 +160,7 @@ type
     Len: Word;
     SentTick: UInt32;
     NeverSent: Boolean;
-    Data: array[0..REL_MAX - 1] of Byte;
+    Data: array of Byte;
   end;
 
   TOooSlot = record
@@ -186,7 +201,7 @@ type
     RelHead: Integer;
     RelCount: Integer;
     RelOut: array of TRelOut;
-    OooIn: array[0..MAX_OOO_SLOTS - 1] of TOooSlot;
+    OooIn: array of TOooSlot;
 
     VisSlots: array of Integer;
     VisIds: array of UInt32;
@@ -208,10 +223,11 @@ type
     OutDgrams: array of TByteBuf;
 {$IFDEF LINUX}
     TxCounts: array[0..MAX_PORTS - 1] of Integer;
-    TxBufs: array[0..MAX_PORTS - 1, 0..TX_BATCH - 1] of TByteBuf;
+    TxBufs: array[0..MAX_PORTS - 1, 0..TX_BATCH - 1] of array of Byte;
     TxPeers: array[0..MAX_PORTS - 1, 0..TX_BATCH - 1] of TSockAddrIn;
     TxIovs: array[0..MAX_PORTS - 1, 0..TX_BATCH - 1] of TIovec;
     TxMsgs: array[0..MAX_PORTS - 1, 0..TX_BATCH - 1] of TMmsghdr;
+    TxCmsgs: array[0..MAX_PORTS - 1, 0..TX_BATCH - 1] of TCmsgUdpSeg;
 {$ENDIF}
   end;
 
@@ -529,8 +545,6 @@ begin
 end;
 
 procedure FreePlayerSlot(Slot: Integer);
-var
-  I: Integer;
 begin
   if not Players[Slot].Active then Exit;
   SessMapRemove(Players[Slot].SessionId);
@@ -542,11 +556,12 @@ begin
   NormDy[Slot] := 0.0;
   Players[Slot].RelHead := 0;
   Players[Slot].RelCount := 0;
+  if Length(Players[Slot].RelOut) > 32 then
+    SetLength(Players[Slot].RelOut, 0);
   SetLength(Players[Slot].VisSlots, 0);
   SetLength(Players[Slot].VisIds, 0);
   Players[Slot].VisCount := 0;
-  for I := 0 to MAX_OOO_SLOTS - 1 do
-    Players[Slot].OooIn[I].Valid := False;
+  SetLength(Players[Slot].OooIn, 0);
   FreeSlots[FreeCount] := Slot;
   Inc(FreeCount);
   while (MaxSlotUsed >= 0) and (not Players[MaxSlotUsed].Active) do
@@ -555,16 +570,29 @@ end;
 
 function AllocReliableBuf(Slot: Integer; Len: Integer): PByte;
 var
-  Tail, OldCap, NewCap, I, Idx: Integer;
+  Tail, LastTail, OldCap, NewCap, I, Idx, OldLen: Integer;
   NewArr: array of TRelOut;
 begin
   if (Len <= 0) or (Len > REL_MAX) then Exit(nil);
+  OldCap := Length(Players[Slot].RelOut);
+  if (OldCap > 0) and (Players[Slot].RelCount > 0) then
+  begin
+    LastTail := (Players[Slot].RelHead + Players[Slot].RelCount - 1) mod OldCap;
+    if Players[Slot].RelOut[LastTail].NeverSent and
+       (Integer(Players[Slot].RelOut[LastTail].Len) + Len <= REL_MAX) then
+    begin
+      OldLen := Integer(Players[Slot].RelOut[LastTail].Len);
+      if Length(Players[Slot].RelOut[LastTail].Data) < OldLen + Len then
+        SetLength(Players[Slot].RelOut[LastTail].Data, REL_MAX);
+      Players[Slot].RelOut[LastTail].Len := Word(OldLen + Len);
+      Exit(@Players[Slot].RelOut[LastTail].Data[OldLen]);
+    end;
+  end;
   if Players[Slot].RelCount >= MAX_REL_QUEUE then
   begin
     Players[Slot].DropRequested := True;
     Exit(nil);
   end;
-  OldCap := Length(Players[Slot].RelOut);
   if OldCap = 0 then
   begin
     SetLength(Players[Slot].RelOut, 16);
@@ -589,6 +617,8 @@ begin
   Players[Slot].RelOut[Tail].Len := Word(Len);
   Players[Slot].RelOut[Tail].SentTick := Tick;
   Players[Slot].RelOut[Tail].NeverSent := True;
+  if Length(Players[Slot].RelOut[Tail].Data) < Len then
+    SetLength(Players[Slot].RelOut[Tail].Data, Len);
   Inc(Players[Slot].RelCount);
   Result := @Players[Slot].RelOut[Tail].Data[0];
 end;
@@ -736,8 +766,6 @@ begin
             Inc(Players[Slot].Charges);
           UpdatePlayerFlags(Slot);
           FLen := BuildResultFrame(@Tmp[0], Seq, Outcome, Players[Slot].Balance);
-          EnqueueReliable(Slot, @Tmp[0], FLen);
-          FLen := BuildExtScoreFrame(@Tmp[0], Players[Slot].SurgeScore, Players[Slot].Charges);
           EnqueueReliable(Slot, @Tmp[0], FLen);
         end
         else
@@ -1078,7 +1106,7 @@ var
   Reply: array[0..31] of Byte;
   Pos: Integer;
   SessId, Ack, RelSeq: UInt32;
-  RelLen: Word;
+  RelLen, ULen: Word;
   Progress: Boolean;
 begin
   for SockIdx := 0 to High(Sockets) do
@@ -1130,8 +1158,7 @@ begin
                     Players[Slot].RelNext := 1;
                     Players[Slot].RelHead := 0;
                     Players[Slot].RelCount := 0;
-                    for I := 0 to MAX_OOO_SLOTS - 1 do
-                      Players[Slot].OooIn[I].Valid := False;
+                    SetLength(Players[Slot].OooIn, 0);
                     SessMapPut(Players[Slot].SessionId, Slot);
                     PeerNoncePut(PeerNonceHash(Peer, Nonce), Slot);
                   end;
@@ -1163,11 +1190,19 @@ begin
                 P := DATA_HDR;
                 for I := 0 to NRel - 1 do
                 begin
-                  if P + REL_HDR > N then Break;
+                  if P + REL_HDR > N then
+                  begin
+                    Players[Slot].DropRequested := True;
+                    Break;
+                  end;
                   RelSeq := ReadU32(@Pkt^.Data[0], P);
                   RelLen := ReadU16(@Pkt^.Data[0], P + 4);
                   Inc(P, REL_HDR);
-                  if (RelLen > REL_MAX) or (P + Integer(RelLen) > N) then Break;
+                  if (RelLen = 0) or (RelLen > REL_MAX) or (P + Integer(RelLen) > N) then
+                  begin
+                    Players[Slot].DropRequested := True;
+                    Break;
+                  end;
 
                   if RelSeq = Players[Slot].AckToSend then
                   begin
@@ -1176,8 +1211,14 @@ begin
                   end
                   else if RelSeq > Players[Slot].AckToSend then
                   begin
+                    if Length(Players[Slot].OooIn) = 0 then
+                    begin
+                      SetLength(Players[Slot].OooIn, MAX_OOO_SLOTS);
+                      for Pos := 0 to MAX_OOO_SLOTS - 1 do
+                        Players[Slot].OooIn[Pos].Valid := False;
+                    end;
                     FreeOoo := -1;
-                    for Pos := 0 to MAX_OOO_SLOTS - 1 do
+                    for Pos := 0 to High(Players[Slot].OooIn) do
                     begin
                       if Players[Slot].OooIn[Pos].Valid and (Players[Slot].OooIn[Pos].Seq = RelSeq) then
                       begin
@@ -1199,19 +1240,41 @@ begin
                 end;
 
                 { Drain buffered out-of-order messages }
-                repeat
-                  Progress := False;
-                  for Pos := 0 to MAX_OOO_SLOTS - 1 do
-                  begin
-                    if Players[Slot].OooIn[Pos].Valid and (Players[Slot].OooIn[Pos].Seq = Players[Slot].AckToSend) then
+                if Length(Players[Slot].OooIn) > 0 then
+                begin
+                  repeat
+                    Progress := False;
+                    for Pos := 0 to High(Players[Slot].OooIn) do
                     begin
-                      Players[Slot].OooIn[Pos].Valid := False;
-                      ProcessReliableBody(Slot, @Players[Slot].OooIn[Pos].Data[0], Integer(Players[Slot].OooIn[Pos].Len));
-                      Inc(Players[Slot].AckToSend);
-                      Progress := True;
+                      if Players[Slot].OooIn[Pos].Valid and (Players[Slot].OooIn[Pos].Seq = Players[Slot].AckToSend) then
+                      begin
+                        Players[Slot].OooIn[Pos].Valid := False;
+                        ProcessReliableBody(Slot, @Players[Slot].OooIn[Pos].Data[0], Integer(Players[Slot].OooIn[Pos].Len));
+                        Inc(Players[Slot].AckToSend);
+                        Progress := True;
+                      end;
                     end;
+                  until (not Progress) or Players[Slot].DropRequested;
+                end;
+
+                { Parse optional trailing unreliable client frames }
+                while (not Players[Slot].DropRequested) and (P < N) do
+                begin
+                  if P + 2 > N then
+                  begin
+                    Players[Slot].DropRequested := True;
+                    Break;
                   end;
-                until (not Progress) or Players[Slot].DropRequested;
+                  ULen := ReadU16(@Pkt^.Data[0], P);
+                  Inc(P, 2);
+                  if (ULen = 0) or (P + Integer(ULen) > N) then
+                  begin
+                    Players[Slot].DropRequested := True;
+                    Break;
+                  end;
+                  HandleClientFrame(Slot, Pkt^.Data[P], @Pkt^.Data[P + 1], Integer(ULen) - 1);
+                  Inc(P, Integer(ULen));
+                end;
 
                 if Players[Slot].DropRequested then
                   FreePlayerSlot(Slot);
@@ -1247,7 +1310,7 @@ begin
   begin
     if Players[I].Active then
     begin
-      if Now - Players[I].LastHeardMs > IDLE_TIMEOUT_MS then
+      if Players[I].DropRequested or (Now - Players[I].LastHeardMs > IDLE_TIMEOUT_MS) then
       begin
         FreePlayerSlot(I);
         Continue;
@@ -1337,7 +1400,7 @@ var
   P: PByte;
   MsgLen: Word;
 {$IFDEF LINUX}
-  SIdx, C: Integer;
+  SIdx, C, SliceStart, SliceN, TotalBytes, DLen: Integer;
 {$ENDIF}
 
   procedure StartDgram;
@@ -1459,22 +1522,47 @@ begin
   begin
     W.OutDgrams[DgramIdx].Data[17] := Byte(DgramIdx);
     W.OutDgrams[DgramIdx].Data[18] := Byte(NumDgrams);
+  end;
+  SliceStart := 0;
+  while SliceStart < NumDgrams do
+  begin
+    SliceN := NumDgrams - SliceStart;
+    if SliceN > 64 then SliceN := 64;
+    TotalBytes := (SliceN - 1) * DGRAM_MAX + W.OutDgrams[SliceStart + SliceN - 1].Len;
     if W.TxCounts[SIdx] >= TX_BATCH then
     begin
       c_sendmmsg(Sockets[SIdx], @W.TxMsgs[SIdx, 0], LongWord(W.TxCounts[SIdx]), 0);
       W.TxCounts[SIdx] := 0;
     end;
     C := W.TxCounts[SIdx];
-    Move(W.OutDgrams[DgramIdx].Data[0], W.TxBufs[SIdx, C].Data[0], W.OutDgrams[DgramIdx].Len);
+    if Length(W.TxBufs[SIdx, C]) < TotalBytes then
+      SetLength(W.TxBufs[SIdx, C], TotalBytes);
+    for DgramIdx := 0 to SliceN - 1 do
+    begin
+      DLen := W.OutDgrams[SliceStart + DgramIdx].Len;
+      Move(W.OutDgrams[SliceStart + DgramIdx].Data[0], W.TxBufs[SIdx, C][DgramIdx * DGRAM_MAX], DLen);
+      if (DgramIdx < SliceN - 1) and (DLen < DGRAM_MAX) then
+        FillChar(W.TxBufs[SIdx, C][DgramIdx * DGRAM_MAX + DLen], DGRAM_MAX - DLen, 0);
+    end;
     W.TxPeers[SIdx, C] := Players[Slot].Peer;
-    W.TxIovs[SIdx, C].iov_base := @W.TxBufs[SIdx, C].Data[0];
-    W.TxIovs[SIdx, C].iov_len := UInt64(W.OutDgrams[DgramIdx].Len);
+    W.TxIovs[SIdx, C].iov_base := @W.TxBufs[SIdx, C][0];
+    W.TxIovs[SIdx, C].iov_len := UInt64(TotalBytes);
     FillChar(W.TxMsgs[SIdx, C], SizeOf(TMmsghdr), 0);
     W.TxMsgs[SIdx, C].msg_hdr.msg_name := @W.TxPeers[SIdx, C];
     W.TxMsgs[SIdx, C].msg_hdr.msg_namelen := SizeOf(TSockAddrIn);
     W.TxMsgs[SIdx, C].msg_hdr.msg_iov := @W.TxIovs[SIdx, C];
     W.TxMsgs[SIdx, C].msg_hdr.msg_iovlen := 1;
+    if SliceN > 1 then
+    begin
+      W.TxCmsgs[SIdx, C].cmsg_len := 18;
+      W.TxCmsgs[SIdx, C].cmsg_level := SOL_UDP;
+      W.TxCmsgs[SIdx, C].cmsg_type := UDP_SEGMENT;
+      W.TxCmsgs[SIdx, C].seg_size := DGRAM_MAX;
+      W.TxMsgs[SIdx, C].msg_hdr.msg_control := @W.TxCmsgs[SIdx, C];
+      W.TxMsgs[SIdx, C].msg_hdr.msg_controllen := 24;
+    end;
     Inc(W.TxCounts[SIdx]);
+    Inc(SliceStart, SliceN);
   end;
 {$ELSE}
   for DgramIdx := 0 to NumDgrams - 1 do
@@ -2022,6 +2110,9 @@ end;
 procedure RunServer(const Cfg: TServerConfig);
 var
   I, BufSz: Integer;
+{$IFDEF LINUX}
+  MtuDisc: Integer;
+{$ENDIF}
   StartMs, NextTickMs, Now: UInt64;
   Tmp: array[0..63] of Byte;
   FLen: Integer;
@@ -2029,12 +2120,16 @@ begin
   InitServerState(Cfg);
 
   SetLength(Sockets, Cfg.NumPorts);
-  BufSz := 4 * 1024 * 1024;
+  BufSz := 16 * 1024 * 1024;
   for I := 0 to Integer(Cfg.NumPorts) - 1 do
   begin
     Sockets[I] := BindUdpSocket(Cfg.BindAddr, Integer(Cfg.BasePort) + I);
     c_setsockopt(Sockets[I], SOL_SOCKET, SO_RCVBUF, @BufSz, SizeOf(BufSz));
     c_setsockopt(Sockets[I], SOL_SOCKET, SO_SNDBUF, @BufSz, SizeOf(BufSz));
+{$IFDEF LINUX}
+    MtuDisc := IP_PMTUDISC_DO;
+    c_setsockopt(Sockets[I], IPPROTO_IP, IP_MTU_DISCOVER, @MtuDisc, SizeOf(MtuDisc));
+{$ENDIF}
   end;
 
   InitIoThreads;
