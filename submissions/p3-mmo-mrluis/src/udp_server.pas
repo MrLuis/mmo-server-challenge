@@ -132,6 +132,7 @@ function c_sendto(s: LongInt; buf: Pointer; len: LongInt; flags: LongInt; dst: P
 function c_sendmmsg(sockfd: LongInt; msgvec: Pointer; vlen: LongWord; flags: LongInt): LongInt; cdecl; external 'c' name 'sendmmsg';
 function c_recvmmsg(sockfd: LongInt; msgvec: Pointer; vlen: LongWord; flags: LongInt; timeout: Pointer): LongInt; cdecl; external 'c' name 'recvmmsg';
 function c_errno_location: PInteger; cdecl; external 'c' name '__errno_location';
+function c_connect(s: LongInt; addr: Pointer; addrlen: LongWord): LongInt; cdecl; external 'c' name 'connect';
 function c_sched_getaffinity(pid: LongInt; size: UInt64; mask: Pointer): LongInt; cdecl; external 'c' name 'sched_getaffinity';
 function c_sched_setaffinity(pid: LongInt; size: UInt64; mask: Pointer): LongInt; cdecl; external 'c' name 'sched_setaffinity';
 {$ENDIF}
@@ -2220,6 +2221,27 @@ begin
     WriteLn('bind() failed on port ', Port);
     Halt(1);
   end;
+{$IFDEF LINUX}
+  { Fixed transmit hash: connect() gives the socket a random sk_txhash without
+    sending anything, and disconnecting (AF_UNSPEC) keeps it and the bound
+    port. GSO packets then skip flow dissection and the socket always feeds the
+    same NIC TX queue. Technique from the Snow Man's Land entry. If there is
+    no route (e.g. a loopback-only bind) the connect fails and nothing changes. }
+  FillChar(Addr, SizeOf(Addr), 0);
+  Addr.family := AF_INET;
+  Addr.port := Word(9 shl 8);            { port 9 (discard), network order }
+  Addr.addr := $01FFFF0A;               { 10.255.255.1, network order }
+  if c_connect(S, @Addr, SizeOf(Addr)) = 0 then
+  begin
+    FillChar(Addr, SizeOf(Addr), 0);    { family 0 = AF_UNSPEC: disconnect }
+    if c_connect(S, @Addr, SizeOf(Addr)) <> 0 then
+    begin
+      { Still connected: it would drop every client's datagrams }
+      WriteLn('disconnect after txhash setup failed on port ', Port);
+      Halt(1);
+    end;
+  end;
+{$ENDIF}
   Result := S;
 end;
 
