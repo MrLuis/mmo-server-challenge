@@ -222,8 +222,10 @@ type
   end;
 
   TWorkerScratch = record
-    InViewStamp: array of UInt32;
-    KeepStamp: array of UInt32;
+    { Per observed slot, for the player being processed: CurStamp = was in
+      view last tick, CurStamp + 1 = in view this tick. One array, so each
+      neighbour costs one cache line instead of two. CurStamp steps by 2. }
+    Mark: array of UInt32;
     CurStamp: UInt32;
     { This tick's STATE records, already in wire format (13 bytes each) }
     StateBytes: array of Byte;
@@ -289,6 +291,10 @@ var
   NormDx: array[0..MAX_PLAYERS_CAP - 1] of Single;
   NormDy: array[0..MAX_PLAYERS_CAP - 1] of Single;
   PlayerCell: array[0..MAX_PLAYERS_CAP - 1] of Integer;
+  { PlayerId of the slot's occupant if it is active and welcomed, else 0.
+    A compact copy (128 KB, stays in cache) of what the visibility pass checks
+    for every visible neighbour, instead of reading the large TPlayer record. }
+  LiveId: array[0..MAX_PLAYERS_CAP - 1] of UInt32;
 
   CellCounts: array[0..GRID_CELLS - 1] of Integer;
   CellStart: array[0..GRID_CELLS - 1] of Integer;
@@ -383,6 +389,7 @@ begin
   begin
     Players[I].Active := False;
     Players[I].VisCount := 0;
+    LiveId[I] := 0;
     NormDx[I] := 0.0;
     NormDy[I] := 0.0;
     FreeSlots[FreeCount] := I;
@@ -396,9 +403,8 @@ begin
 
   for I := 0 to NumWorkers - 1 do
   begin
-    SetLength(WorkerScratch[I].InViewStamp, MAX_PLAYERS_CAP);
-    SetLength(WorkerScratch[I].KeepStamp, MAX_PLAYERS_CAP);
-    WorkerScratch[I].CurStamp := 1;
+    SetLength(WorkerScratch[I].Mark, MAX_PLAYERS_CAP);
+    WorkerScratch[I].CurStamp := 0;
     SetLength(WorkerScratch[I].StateBytes, 1024 * STATE_REC_SIZE);
     SetLength(WorkerScratch[I].LeaveScratch, 1024);
     SetLength(WorkerScratch[I].OutDgrams, 64);
@@ -574,6 +580,7 @@ begin
   PeerNonceRemove(PeerNonceHash(Players[Slot].Peer, Players[Slot].ConnectNonce));
   Players[Slot].Active := False;
   Players[Slot].Welcomed := False;
+  LiveId[Slot] := 0;
   Players[Slot].DropRequested := False;
   NormDx[Slot] := 0.0;
   NormDy[Slot] := 0.0;
@@ -752,6 +759,7 @@ begin
           Players[Slot].Layer := 0;
           Players[Slot].Flags := 0;
           Players[Slot].Welcomed := True;
+          LiveId[Slot] := Players[Slot].PlayerId;
 
           FLen := BuildWelcomeFrame(@Tmp[0], Players[Slot].PlayerId, Tick, PosX[Slot], PosY[Slot], Players[Slot].Name);
           EnqueueReliable(Slot, @Tmp[0], FLen);
@@ -1757,9 +1765,9 @@ var
   RelPtr: PByte;
 begin
   if Other = Slot then Exit;
-  if W.InViewStamp[Other] = W.CurStamp then
+  if W.Mark[Other] = W.CurStamp then
   begin
-    W.KeepStamp[Other] := W.CurStamp;
+    W.Mark[Other] := W.CurStamp + 1;
     { Far records (50-155 units) go out every 4th tick, phased by the observed
       player's id so each tick carries a quarter of them instead of all on one }
     if (DistSq <= Single(NEAR_RADIUS_SQ)) or (((TickPhase + (OId and 3)) and 3) = 0) then
@@ -1770,7 +1778,7 @@ begin
   end
   else if DistSq <= Single(AOI_RADIUS_SQ) then
   begin
-    W.KeepStamp[Other] := W.CurStamp;
+    W.Mark[Other] := W.CurStamp + 1;
     I := Players[Slot].VisCount;
     if I >= Length(Players[Slot].VisSlots) then
     begin
@@ -1804,9 +1812,9 @@ begin
   begin
     Other := Players[Slot].VisSlots[I];
     { The id check drops an entry whose slot was reused by another player:
-      the new occupant sets KeepStamp for the slot, not for the old id. }
-    if (W.KeepStamp[Other] = W.CurStamp) and
-       (Players[Other].PlayerId = Players[Slot].VisIds[I]) then
+      the new occupant marks the slot, not the old id. }
+    if (W.Mark[Other] = W.CurStamp + 1) and
+       (LiveId[Other] = Players[Slot].VisIds[I]) then
     begin
       Players[Slot].VisSlots[WriteIdx] := Other;
       Players[Slot].VisIds[WriteIdx] := Players[Slot].VisIds[I];
@@ -1858,20 +1866,19 @@ var
   TickPhase: Cardinal;
 begin
   { Reset before the counter would wrap: overflow checks are on by default in p3 }
-  if W.CurStamp = $FFFFFFFF then
+  if W.CurStamp >= $FFFFFFF0 then
   begin
-    FillChar(W.InViewStamp[0], Length(W.InViewStamp) * SizeOf(UInt32), 0);
-    FillChar(W.KeepStamp[0], Length(W.KeepStamp) * SizeOf(UInt32), 0);
-    W.CurStamp := 1;
+    FillChar(W.Mark[0], Length(W.Mark) * SizeOf(UInt32), 0);
+    W.CurStamp := 2;
   end
   else
-    Inc(W.CurStamp);
+    Inc(W.CurStamp, 2);
 
   for I := 0 to Players[Slot].VisCount - 1 do
   begin
     Other := Players[Slot].VisSlots[I];
-    if Players[Other].Active and Players[Other].Welcomed and (Players[Other].PlayerId = Players[Slot].VisIds[I]) then
-      W.InViewStamp[Other] := W.CurStamp;
+    if LiveId[Other] = Players[Slot].VisIds[I] then
+      W.Mark[Other] := W.CurStamp;
   end;
 
   Px := PosX[Slot];
@@ -1960,20 +1967,19 @@ var
   TickPhase: Cardinal;
 begin
   { Reset before the counter would wrap: overflow checks are on by default in p3 }
-  if W.CurStamp = $FFFFFFFF then
+  if W.CurStamp >= $FFFFFFF0 then
   begin
-    FillChar(W.InViewStamp[0], Length(W.InViewStamp) * SizeOf(UInt32), 0);
-    FillChar(W.KeepStamp[0], Length(W.KeepStamp) * SizeOf(UInt32), 0);
-    W.CurStamp := 1;
+    FillChar(W.Mark[0], Length(W.Mark) * SizeOf(UInt32), 0);
+    W.CurStamp := 2;
   end
   else
-    Inc(W.CurStamp);
+    Inc(W.CurStamp, 2);
 
   for I := 0 to Players[Slot].VisCount - 1 do
   begin
     Other := Players[Slot].VisSlots[I];
-    if Players[Other].Active and Players[Other].Welcomed and (Players[Other].PlayerId = Players[Slot].VisIds[I]) then
-      W.InViewStamp[Other] := W.CurStamp;
+    if LiveId[Other] = Players[Slot].VisIds[I] then
+      W.Mark[Other] := W.CurStamp;
   end;
 
   Px := PosX[Slot];
