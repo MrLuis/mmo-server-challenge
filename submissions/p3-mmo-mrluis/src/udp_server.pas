@@ -56,6 +56,8 @@ type
   TThreadFunc = function(Arg: Pointer): Pointer; cdecl;
   TOpaqueSync = array[0..7] of UInt64;
   PInteger = ^Integer;
+  PUInt32 = ^UInt32;
+  PUInt64 = ^UInt64;
 
   TPollFd = record
     fd: LongInt;
@@ -226,10 +228,11 @@ type
   end;
 
   TWorkerScratch = record
-    { Per observed slot, for the player being processed: CurStamp = was in
-      view last tick, CurStamp + 1 = in view this tick. One array, so each
-      neighbour costs one cache line instead of two. CurStamp steps by 2. }
-    Mark: array of UInt32;
+    { Per observed slot, for the player being processed: (stamp shl 32) or
+      the id seen there. Stamp CurStamp = was in view last tick, CurStamp + 1
+      = in view this tick; CurStamp steps by 2. Carrying the id means a slot
+      reused by another player never matches, so no liveness lookup is needed. }
+    Mark: array of UInt64;
     CurStamp: UInt32;
     { This tick's STATE records, already in wire format (13 bytes each) }
     StateBytes: array of Byte;
@@ -296,8 +299,8 @@ var
   NormDy: array[0..MAX_PLAYERS_CAP - 1] of Single;
   PlayerCell: array[0..MAX_PLAYERS_CAP - 1] of Integer;
   { PlayerId of the slot's occupant if it is active and welcomed, else 0.
-    A compact copy (128 KB, stays in cache) of what the visibility pass checks
-    for every visible neighbour, instead of reading the large TPlayer record. }
+    A compact copy (128 KB, stays in cache) of what the grid scans for chat and
+    pulse check, instead of reading the large TPlayer record. }
   LiveId: array[0..MAX_PLAYERS_CAP - 1] of UInt32;
 
   CellCounts: array[0..GRID_CELLS - 1] of Integer;
@@ -737,11 +740,8 @@ end;
 { True if grid entry K (built last tick) still refers to the same welcomed
   player. Between ticks a slot can be freed or reused by a new, unwelcomed one. }
 function GridEntryLive(K: Integer): Boolean; inline;
-var
-  O: Integer;
 begin
-  O := GridSlot[K];
-  Result := Players[O].Active and Players[O].Welcomed and (Players[O].PlayerId = GridId[K]);
+  Result := LiveId[GridSlot[K]] = GridId[K];
 end;
 
 procedure HandleClientFrame(Slot: Integer; Op: Byte; Payload: PByte; PayloadLen: Integer);
@@ -1795,16 +1795,47 @@ begin
   W.StateBytes[Off + 12] := OFlags;
 end;
 
+{ Start a player's visibility pass: advance the stamp and mark every slot
+  that was in view last tick with that player's id. }
+procedure MarkPreviousView(Slot: Integer; var W: TWorkerScratch);
+var
+  I, N: Integer;
+  VS: PInteger;
+  VI: PUInt32;
+  M: PUInt64;
+  Hi: UInt64;
+begin
+  { Reset before the counter would wrap: overflow checks are on by default in p3 }
+  if W.CurStamp >= $FFFFFFF0 then
+  begin
+    FillChar(W.Mark[0], Length(W.Mark) * SizeOf(UInt64), 0);
+    W.CurStamp := 2;
+  end
+  else
+    Inc(W.CurStamp, 2);
+  N := Players[Slot].VisCount;
+  if N = 0 then Exit;
+  { Local pointers: a store through M can't make the compiler reload them }
+  VS := @Players[Slot].VisSlots[0];
+  VI := @Players[Slot].VisIds[0];
+  M := @W.Mark[0];
+  Hi := UInt64(W.CurStamp) shl 32;
+  for I := 0 to N - 1 do
+    M[VS[I]] := Hi or VI[I];
+end;
+
 procedure AddVisibleNeighbor(Slot, Other: Integer; Ox, Oy: Single; OId: UInt32; OFlags: Byte;
   DistSq: Single; TickPhase: Cardinal; var W: TWorkerScratch; var StateCount: Integer); inline;
 var
   I, NewCap, FLen: Integer;
   RelPtr: PByte;
+  Key: UInt64;
 begin
   if Other = Slot then Exit;
-  if W.Mark[Other] = W.CurStamp then
+  Key := (UInt64(W.CurStamp) shl 32) or OId;
+  if W.Mark[Other] = Key then
   begin
-    W.Mark[Other] := W.CurStamp + 1;
+    W.Mark[Other] := Key + (UInt64(1) shl 32);
     { Far records (50-155 units) go out every 4th tick, phased by the observed
       player's id so each tick carries a quarter of them instead of all on one }
     if (DistSq <= Single(NEAR_RADIUS_SQ)) or (((TickPhase + (OId and 3)) and 3) = 0) then
@@ -1815,7 +1846,7 @@ begin
   end
   else if DistSq <= Single(AOI_RADIUS_SQ) then
   begin
-    W.Mark[Other] := W.CurStamp + 1;
+    W.Mark[Other] := Key + (UInt64(1) shl 32);
     I := Players[Slot].VisCount;
     if I >= Length(Players[Slot].VisSlots) then
     begin
@@ -1842,27 +1873,39 @@ procedure FinishVisibilityAndSend(Slot: Integer; StateCount: Integer; var W: TWo
 var
   I, Other, LeaveCount, WriteIdx, FLen, LPos, LChunk, LIdx: Integer;
   RelPtr: PByte;
+  Kept: UInt64;
+  Id: UInt32;
+  VS: PInteger;
+  VI: PUInt32;
+  M: PUInt64;
 begin
   LeaveCount := 0;
   WriteIdx := 0;
-  for I := 0 to Players[Slot].VisCount - 1 do
+  if Players[Slot].VisCount > 0 then
   begin
-    Other := Players[Slot].VisSlots[I];
-    { The id check drops an entry whose slot was reused by another player:
-      the new occupant marks the slot, not the old id. }
-    if (W.Mark[Other] = W.CurStamp + 1) and
-       (LiveId[Other] = Players[Slot].VisIds[I]) then
+    VS := @Players[Slot].VisSlots[0];
+    VI := @Players[Slot].VisIds[0];
+    M := @W.Mark[0];
+    Kept := UInt64(W.CurStamp + 1) shl 32;
+    for I := 0 to Players[Slot].VisCount - 1 do
     begin
-      Players[Slot].VisSlots[WriteIdx] := Other;
-      Players[Slot].VisIds[WriteIdx] := Players[Slot].VisIds[I];
-      Inc(WriteIdx);
-    end
-    else
-    begin
-      if LeaveCount >= Length(W.LeaveScratch) then
-        SetLength(W.LeaveScratch, Length(W.LeaveScratch) * 2);
-      W.LeaveScratch[LeaveCount] := Players[Slot].VisIds[I];
-      Inc(LeaveCount);
+      Other := VS[I];
+      Id := VI[I];
+      { Kept this tick with the same id: a slot reused by another player
+        carries the new id in its mark, so the old entry leaves }
+      if M[Other] = (Kept or Id) then
+      begin
+        VS[WriteIdx] := Other;
+        VI[WriteIdx] := Id;
+        Inc(WriteIdx);
+      end
+      else
+      begin
+        if LeaveCount >= Length(W.LeaveScratch) then
+          SetLength(W.LeaveScratch, Length(W.LeaveScratch) * 2);
+        W.LeaveScratch[LeaveCount] := Id;
+        Inc(LeaveCount);
+      end;
     end;
   end;
   Players[Slot].VisCount := WriteIdx;
@@ -1895,28 +1938,14 @@ end;
 
 procedure ProcessVisibilityAndSend4(Slot: Integer; var W: TWorkerScratch);
 var
-  I, Cx0, Cx1, Cy0, Cy1, Gy, Cell, K, KEnd, Lane, Other, StateCount: Integer;
+  I, Cx0, Cx1, Cy0, Cy1, Gy, Cell, K, KEnd, Lane, StateCount: Integer;
   Px, Py, Ox, Oy, Dx, Dy, DistSq, Half, Ey, EySq: Single;
   Px4, Py4, Keep4: array[0..3] of Single;
   Vpx, Vpy, VKeepSq, Vdx, Vdy, Vd2: TS4;
   Mask: Cardinal;
   TickPhase: Cardinal;
 begin
-  { Reset before the counter would wrap: overflow checks are on by default in p3 }
-  if W.CurStamp >= $FFFFFFF0 then
-  begin
-    FillChar(W.Mark[0], Length(W.Mark) * SizeOf(UInt32), 0);
-    W.CurStamp := 2;
-  end
-  else
-    Inc(W.CurStamp, 2);
-
-  for I := 0 to Players[Slot].VisCount - 1 do
-  begin
-    Other := Players[Slot].VisSlots[I];
-    if LiveId[Other] = Players[Slot].VisIds[I] then
-      W.Mark[Other] := W.CurStamp;
-  end;
+  MarkPreviousView(Slot, W);
 
   Px := PosX[Slot];
   Py := PosY[Slot];
@@ -1996,28 +2025,14 @@ end;
 [Target('avx2')]
 procedure ProcessVisibilityAndSend8(Slot: Integer; var W: TWorkerScratch);
 var
-  I, Cx0, Cx1, Cy0, Cy1, Gy, Cell, K, KEnd, Lane, Other, StateCount: Integer;
+  I, Cx0, Cx1, Cy0, Cy1, Gy, Cell, K, KEnd, Lane, StateCount: Integer;
   Px, Py, Ox, Oy, Dx, Dy, DistSq, Half, Ey, EySq: Single;
   Px8, Py8, Keep8: array[0..7] of Single;
   Vpx, Vpy, VKeepSq, Vdx, Vdy, Vd2: TS8;
   Mask: Cardinal;
   TickPhase: Cardinal;
 begin
-  { Reset before the counter would wrap: overflow checks are on by default in p3 }
-  if W.CurStamp >= $FFFFFFF0 then
-  begin
-    FillChar(W.Mark[0], Length(W.Mark) * SizeOf(UInt32), 0);
-    W.CurStamp := 2;
-  end
-  else
-    Inc(W.CurStamp, 2);
-
-  for I := 0 to Players[Slot].VisCount - 1 do
-  begin
-    Other := Players[Slot].VisSlots[I];
-    if LiveId[Other] = Players[Slot].VisIds[I] then
-      W.Mark[Other] := W.CurStamp;
-  end;
+  MarkPreviousView(Slot, W);
 
   Px := PosX[Slot];
   Py := PosY[Slot];
