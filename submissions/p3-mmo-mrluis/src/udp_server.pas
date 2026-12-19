@@ -137,6 +137,7 @@ function c_sched_getaffinity(pid: LongInt; size: UInt64; mask: Pointer): LongInt
 function c_sched_setaffinity(pid: LongInt; size: UInt64; mask: Pointer): LongInt; cdecl; external 'c' name 'sched_setaffinity';
 {$ENDIF}
 function c_setsockopt(s: LongInt; level, optname: LongInt; optval: Pointer; optlen: LongInt): LongInt; cdecl; external 'c' name 'setsockopt';
+function c_getsockopt(s: LongInt; level, optname: LongInt; optval: Pointer; optlen: Pointer): LongInt; cdecl; external 'c' name 'getsockopt';
 function c_sysconf(name: LongInt): Int64; cdecl; external 'c' name 'sysconf';
 function c_getentropy(buf: Pointer; buflen: LongWord): LongInt; cdecl; external 'c' name 'getentropy';
 function c_pthread_create(var thread: Pointer; attr: Pointer; start_routine: TThreadFunc; arg: Pointer): LongInt; cdecl; external 'c' name 'pthread_create';
@@ -2383,7 +2384,8 @@ end;
 
 procedure RunServer(const Cfg: TServerConfig);
 var
-  I, BufSz: Integer;
+  I, RcvSz, SndSz, GotRcv, GotSnd: Integer;
+  OptLen: LongWord;
 {$IFDEF LINUX}
   MtuDisc: Integer;
 {$ENDIF}
@@ -2394,12 +2396,16 @@ begin
   InitServerState(Cfg);
 
   SetLength(Sockets, Cfg.NumPorts);
-  BufSz := 16 * 1024 * 1024;
+  { The kernel caps these at net.core.rmem_max / wmem_max (16 MB after
+    ops/tune-linux.sh); setup.sh raises both caps so the 32 MB send buffer
+    sticks. A deeper send buffer absorbs a tick's burst of sendmmsg calls. }
+  RcvSz := 16 * 1024 * 1024;
+  SndSz := 32 * 1024 * 1024;
   for I := 0 to Integer(Cfg.NumPorts) - 1 do
   begin
     Sockets[I] := BindUdpSocket(Cfg.BindAddr, Integer(Cfg.BasePort) + I);
-    c_setsockopt(Sockets[I], SOL_SOCKET, SO_RCVBUF, @BufSz, SizeOf(BufSz));
-    c_setsockopt(Sockets[I], SOL_SOCKET, SO_SNDBUF, @BufSz, SizeOf(BufSz));
+    c_setsockopt(Sockets[I], SOL_SOCKET, SO_RCVBUF, @RcvSz, SizeOf(RcvSz));
+    c_setsockopt(Sockets[I], SOL_SOCKET, SO_SNDBUF, @SndSz, SizeOf(SndSz));
 {$IFDEF LINUX}
     MtuDisc := IP_PMTUDISC_DO;
     c_setsockopt(Sockets[I], IPPROTO_IP, IP_MTU_DISCOVER, @MtuDisc, SizeOf(MtuDisc));
@@ -2409,9 +2415,18 @@ begin
   InitIoThreads;
   InitWorkerPool;
 
+  { What the kernel actually granted (Linux reports twice the usable size) }
+  GotRcv := 0;
+  GotSnd := 0;
+  OptLen := SizeOf(GotRcv);
+  c_getsockopt(Sockets[0], SOL_SOCKET, SO_RCVBUF, @GotRcv, @OptLen);
+  OptLen := SizeOf(GotSnd);
+  c_getsockopt(Sockets[0], SOL_SOCKET, SO_SNDBUF, @GotSnd, @OptLen);
+
   WriteLn('p3-mmo server listening on ', Cfg.BindAddr, ':', Cfg.BasePort, '-',
     Cfg.BasePort + Cfg.NumPorts - 1, ' (udp) | io threads ', Length(Sockets),
-    ' | workers ', NumWorkers, ' | hotspot seed ', Cfg.HotspotSeed);
+    ' | workers ', NumWorkers, ' | hotspot seed ', Cfg.HotspotSeed,
+    ' | rcvbuf ', GotRcv div 1024, ' KB sndbuf ', GotSnd div 1024, ' KB');
   Flush(Output);
 
   StartMs := NowMs;

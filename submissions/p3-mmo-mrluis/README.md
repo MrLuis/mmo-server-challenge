@@ -11,4 +11,5 @@ A native MMO server written in Pascal using the [`p3`](https://github.com/MrLuis
 ## Stack & Optimizations
 * **Language:** Object Pascal (`--mode=objfpc -O3`) compiled to native machine code via `p3` + LLVM.
 * **UDP Transport:** 16 dedicated per-port IO threads (`poll` + `recvfrom` / Linux `recvmmsg`), stateless cookie handshake, and `sendmmsg` batching on Linux.
+* **Socket buffers:** 32 MB send / 16 MB receive per port. `setup.sh` (run as root after `ops/tune-linux.sh`, sysctl only) raises `net.core.wmem_max` / `rmem_max` to 64 MB so the kernel grants them; the startup line logs the sizes actually granted.
 * **Parallel Fan-Out:** Multi-worker visibility & datagram packing across CPU cores over a 50×50-unit intrusive spatial grid (`200×200` cells) with stamp-based `O(1)` visibility tracking.
