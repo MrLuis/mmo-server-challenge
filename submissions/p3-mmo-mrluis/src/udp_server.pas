@@ -31,6 +31,10 @@ const
   WORK_UNIT_SIZE  = TX_BATCH; { players of one port per work unit: one full sendmmsg }
   RESEND_TICKS    = 5;
   IDLE_TIMEOUT_MS = 5000;
+  HELLO_TIMEOUT_MS = 5000;        { CONNECTed but no HELLO: drop (PROTOCOL.md) }
+  MAX_RX_PKTS_PER_TICK = 256;     { per session, per tick (PROTOCOL.md) }
+  MAX_RX_BYTES_PER_TICK = 262144; { 256 KB per session, per tick }
+  MAX_INQ_PER_PORT = 16384;       { receive queue cap per port; excess is dropped }
   MAX_REL_QUEUE   = 512;
   MAX_OOO_SLOTS   = 16;
 
@@ -131,6 +135,7 @@ function c_errno_location: PInteger; cdecl; external 'c' name '__errno_location'
 {$ENDIF}
 function c_setsockopt(s: LongInt; level, optname: LongInt; optval: Pointer; optlen: LongInt): LongInt; cdecl; external 'c' name 'setsockopt';
 function c_sysconf(name: LongInt): Int64; cdecl; external 'c' name 'sysconf';
+function c_getentropy(buf: Pointer; buflen: LongWord): LongInt; cdecl; external 'c' name 'getentropy';
 function c_pthread_create(var thread: Pointer; attr: Pointer; start_routine: TThreadFunc; arg: Pointer): LongInt; cdecl; external 'c' name 'pthread_create';
 function c_pthread_mutex_init(mutex: Pointer; attr: Pointer): LongInt; cdecl; external 'c' name 'pthread_mutex_init';
 function c_pthread_mutex_lock(mutex: Pointer): LongInt; cdecl; external 'c' name 'pthread_mutex_lock';
@@ -183,6 +188,10 @@ type
     Peer: TSockAddrIn;
     ConnectNonce: UInt64;
     LastHeardMs: UInt64;
+    ConnectMs: UInt64;
+    RxTick: UInt32;
+    RxPkts: Integer;
+    RxBytes: Integer;
 
     PlayerId: UInt32;
     Name: string;
@@ -409,7 +418,10 @@ begin
     PeerNonceVals[I] := -1;
   end;
 
-  CookieSecret := Mix64(NowMs xor Cfg.HotspotSeed xor UInt64($A5A5A5A55A5A5A5A));
+  { Cookie secret from the OS CSPRNG, so cookies can't be predicted from the
+    start time and the public hotspot seed. Fall back only if that fails. }
+  if c_getentropy(@CookieSecret, SizeOf(CookieSecret)) <> 0 then
+    CookieSecret := Mix64(NowMs xor Cfg.HotspotSeed xor UInt64($A5A5A5A55A5A5A5A));
   SplitMixInit(SpawnRng, Cfg.HotspotSeed xor UInt64($123456789ABCDEF0));
   HotspotInit(Hotspot, Cfg.HotspotSeed);
   FillChar(CellCounts[0], SizeOf(CellCounts), 0);
@@ -1040,6 +1052,10 @@ begin
       begin
         c_pthread_mutex_lock(@PortRx[SockIdx].Mutex[0]);
         Cnt := PortRx[SockIdx].InCount;
+        { Bounded queue: under a flood, drop what doesn't fit, like a full socket buffer }
+        if Cnt + BatchN > MAX_INQ_PER_PORT then
+          BatchN := MAX_INQ_PER_PORT - Cnt;
+        if BatchN < 0 then BatchN := 0;
         Cap := Length(PortRx[SockIdx].InQ);
         while Cnt + BatchN > Cap do
         begin
@@ -1078,6 +1094,12 @@ begin
 
       c_pthread_mutex_lock(@PortRx[SockIdx].Mutex[0]);
       Cnt := PortRx[SockIdx].InCount;
+      if Cnt >= MAX_INQ_PER_PORT then
+      begin
+        { Bounded queue: drop the packet }
+        c_pthread_mutex_unlock(@PortRx[SockIdx].Mutex[0]);
+        Continue;
+      end;
       Cap := Length(PortRx[SockIdx].InQ);
       if Cnt >= Cap then
       begin
@@ -1175,6 +1197,10 @@ begin
                     Players[Slot].Peer := Peer;
                     Players[Slot].ConnectNonce := Nonce;
                     Players[Slot].LastHeardMs := Now;
+                    Players[Slot].ConnectMs := Now;
+                    Players[Slot].RxTick := Tick;
+                    Players[Slot].RxPkts := 0;
+                    Players[Slot].RxBytes := 0;
                     Players[Slot].AckToSend := 1;
                     Players[Slot].RelNext := 1;
                     Players[Slot].RelHead := 0;
@@ -1205,6 +1231,21 @@ begin
               if (Slot >= 0) and (Players[Slot].SockIdx = SockIdx) and
                  (Players[Slot].Peer.addr = Peer.addr) and (Players[Slot].Peer.port = Peer.port) then
               begin
+                { Per-tick flood limit (PROTOCOL.md): drop the client }
+                if Players[Slot].RxTick <> Tick then
+                begin
+                  Players[Slot].RxTick := Tick;
+                  Players[Slot].RxPkts := 0;
+                  Players[Slot].RxBytes := 0;
+                end;
+                Inc(Players[Slot].RxPkts);
+                Inc(Players[Slot].RxBytes, N);
+                if (Players[Slot].RxPkts > MAX_RX_PKTS_PER_TICK) or
+                   (Players[Slot].RxBytes > MAX_RX_BYTES_PER_TICK) then
+                begin
+                  FreePlayerSlot(Slot);
+                  Continue;
+                end;
                 Players[Slot].LastHeardMs := Now;
                 Ack := ReadU32(@Pkt^.Data[0], 5);
                 AckReliable(Slot, Ack);
@@ -1338,7 +1379,8 @@ begin
   begin
     if Players[I].Active then
     begin
-      if Players[I].DropRequested or (Now - Players[I].LastHeardMs > IDLE_TIMEOUT_MS) then
+      if Players[I].DropRequested or (Now - Players[I].LastHeardMs > IDLE_TIMEOUT_MS) or
+         ((not Players[I].Welcomed) and (Now - Players[I].ConnectMs > HELLO_TIMEOUT_MS)) then
       begin
         FreePlayerSlot(I);
         Continue;
