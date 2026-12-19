@@ -132,6 +132,8 @@ function c_sendto(s: LongInt; buf: Pointer; len: LongInt; flags: LongInt; dst: P
 function c_sendmmsg(sockfd: LongInt; msgvec: Pointer; vlen: LongWord; flags: LongInt): LongInt; cdecl; external 'c' name 'sendmmsg';
 function c_recvmmsg(sockfd: LongInt; msgvec: Pointer; vlen: LongWord; flags: LongInt; timeout: Pointer): LongInt; cdecl; external 'c' name 'recvmmsg';
 function c_errno_location: PInteger; cdecl; external 'c' name '__errno_location';
+function c_sched_getaffinity(pid: LongInt; size: UInt64; mask: Pointer): LongInt; cdecl; external 'c' name 'sched_getaffinity';
+function c_sched_setaffinity(pid: LongInt; size: UInt64; mask: Pointer): LongInt; cdecl; external 'c' name 'sched_setaffinity';
 {$ENDIF}
 function c_setsockopt(s: LongInt; level, optname: LongInt; optval: Pointer; optlen: LongInt): LongInt; cdecl; external 'c' name 'setsockopt';
 function c_sysconf(name: LongInt): Int64; cdecl; external 'c' name 'sysconf';
@@ -307,6 +309,8 @@ var
 
   { Worker pool & per-worker scratch buffers }
   NumWorkers: Integer = 1;
+  { CPU each worker pins itself to (-1 = not pinned) }
+  WorkerCpu: array[0..MAX_WORKERS - 1] of Integer;
   WorkerScratch: array[0..MAX_WORKERS - 1] of TWorkerScratch;
   WorkerIds: array[0..MAX_WORKERS - 1] of Integer;
   WorkerThreads: array[0..MAX_WORKERS - 1] of Pointer;
@@ -380,6 +384,11 @@ procedure InitServerState(const Cfg: TServerConfig);
 var
   I, Sz: Integer;
   Cpus: Int64;
+{$IFDEF LINUX}
+  CpuSet: array[0..15] of UInt64; { 1024-bit cpu_set_t }
+  CpuList: array[0..1023] of Integer;
+  NCpu: Integer;
+{$ENDIF}
 begin
   SetLength(Players, MAX_PLAYERS_CAP);
   SetLength(FreeSlots, MAX_PLAYERS_CAP);
@@ -396,7 +405,33 @@ begin
     Inc(FreeCount);
   end;
 
+  for I := 0 to MAX_WORKERS - 1 do
+    WorkerCpu[I] := -1;
   Cpus := c_sysconf(SC_NPROCESSORS_ONLN);
+{$IFDEF LINUX}
+  { One worker per CPU we may run on (the affinity mask, e.g. under taskset or
+    a cgroup), each pinned to its own CPU so workers don't migrate or pile up.
+    P3MMO_PIN=0 keeps the worker count but turns pinning off. }
+  FillChar(CpuSet, SizeOf(CpuSet), 0);
+  if c_sched_getaffinity(0, SizeOf(CpuSet), @CpuSet) = 0 then
+  begin
+    NCpu := 0;
+    for I := 0 to High(CpuList) do
+      if (CpuSet[I shr 6] and (UInt64(1) shl (I and 63))) <> 0 then
+      begin
+        CpuList[NCpu] := I;
+        Inc(NCpu);
+      end;
+    if NCpu > 0 then
+    begin
+      Cpus := NCpu;
+      if Cpus > MAX_WORKERS then Cpus := MAX_WORKERS;
+      if GetEnvironmentVariable('P3MMO_PIN') <> '0' then
+        for I := 0 to Integer(Cpus) - 1 do
+          WorkerCpu[I] := CpuList[I];
+    end;
+  end;
+{$ENDIF}
   if Cpus < 1 then Cpus := 1;
   if Cpus > MAX_WORKERS then Cpus := MAX_WORKERS;
   NumWorkers := Integer(Cpus);
@@ -2064,10 +2099,19 @@ var
   U, K: Integer;
 {$IFDEF LINUX}
   P, I: Integer;
+  PinSet: array[0..15] of UInt64;
 {$ENDIF}
 begin
   WId := PInteger(Arg)^;
   MyGen := 0;
+{$IFDEF LINUX}
+  if WorkerCpu[WId] >= 0 then
+  begin
+    FillChar(PinSet, SizeOf(PinSet), 0);
+    PinSet[WorkerCpu[WId] shr 6] := UInt64(1) shl (WorkerCpu[WId] and 63);
+    c_sched_setaffinity(0, SizeOf(PinSet), @PinSet);
+  end;
+{$ENDIF}
   while True do
   begin
     c_pthread_mutex_lock(@WorkMutex[0]);
