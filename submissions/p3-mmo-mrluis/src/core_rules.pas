@@ -174,6 +174,8 @@ begin
 end;
 
 function RollUseOutcome(var R: TSplitMix64; out Reward: UInt64): Word;
+  ensures Result < NUM_OUTCOMES;
+  ensures Reward = OUTCOME_REWARDS[Result];
 var
   Roll, Acc: UInt64;
   I: Integer;
@@ -182,6 +184,8 @@ begin
   Acc := 0;
   for I := 0 to NUM_OUTCOMES - 1 do
   begin
+    { Every outcome so far was below the roll, so Acc stays under 1000 }
+    invariant Acc <= Roll;
     Acc := Acc + OUTCOME_WEIGHTS[I];
     if Roll < Acc then
     begin

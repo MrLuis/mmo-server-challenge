@@ -25,6 +25,9 @@ const
   GRID_CELLS = GRID_DIM * GRID_DIM;
 
   MAX_PLAYERS_CAP = 32768;
+  { Session and peer-nonce hash tables: a power of two, indexed with and SessMapMask }
+  SESS_MAP_SIZE = 65536;
+  SessMapMask = SESS_MAP_SIZE - 1;
   MAX_WORKERS     = 16;
   MAX_PORTS       = 16;
   TX_BATCH        = 64;
@@ -273,7 +276,6 @@ var
   { SessionId -> Slot hash map (open addressing, power of 2) }
   SessMapKeys: array of UInt32;
   SessMapVals: array of Integer;
-  SessMapMask: Integer = 65535;
 
   { (Peer, Nonce) -> Slot hash map for O(1) K_CONNECT retry lookup }
   PeerNonceKeys: array of UInt64;
@@ -366,8 +368,18 @@ begin
   Result := UInt64(Ts.tv_sec) * 1000 + UInt64(Ts.tv_nsec div 1000000);
 end;
 
-{ Called once per tick, before it runs, with how late it starts. }
+{ Called once per tick, before it runs, with how late it starts.
+  Proved by verify.sh: the bucket stays in range, each skip is paid for by
+  SKIP_TOKEN_COST tokens, only a late enough tick is skipped, and never two
+  ticks in a row. }
 function SkipThisTick(LateMs: UInt64): Boolean;
+  modifies SkipTokens, SkipPrevSilent;
+  requires (SkipTokens >= 0) and (SkipTokens <= SKIP_TOKEN_MAX);
+  ensures (SkipTokens >= 0) and (SkipTokens <= SKIP_TOKEN_MAX);
+  ensures Result implies ((SkipAfterMs > 0) and (LateMs >= SkipAfterMs));
+  ensures Result implies (not old(SkipPrevSilent));
+  ensures Result implies (SkipTokens + SKIP_TOKEN_COST <= old(SkipTokens) + SKIP_TOKENS_PER_TICK);
+  ensures (SkipAfterMs > 0) implies (SkipPrevSilent = Result);
 begin
   Result := False;
   if SkipAfterMs = 0 then Exit;
@@ -481,8 +493,7 @@ begin
     SetLength(WorkerScratch[I].OutDgrams, 64);
   end;
 
-  Sz := 65536;
-  SessMapMask := Sz - 1;
+  Sz := SESS_MAP_SIZE;
   SetLength(SessMapKeys, Sz);
   SetLength(SessMapVals, Sz);
   SetLength(PeerNonceKeys, Sz);
@@ -516,6 +527,7 @@ begin
 end;
 
 function SessMapGet(SessId: UInt32): Integer;
+  requires (Length(SessMapKeys) = SESS_MAP_SIZE) and (Length(SessMapVals) = SESS_MAP_SIZE);
 var
   Idx: Integer;
 begin
@@ -523,6 +535,7 @@ begin
   Idx := Integer(SessId) and SessMapMask;
   while SessMapKeys[Idx] <> 0 do
   begin
+    invariant (Idx >= 0) and (Idx <= SessMapMask);
     if SessMapKeys[Idx] = SessId then
       Exit(SessMapVals[Idx]);
     Idx := (Idx + 1) and SessMapMask;
@@ -635,7 +648,17 @@ begin
   Result := -1;
 end;
 
+{ Proved by verify.sh: the free list stays within its array, and a slot
+  handed out is a valid index that MaxSlotUsed covers. }
 function AllocPlayerSlot: Integer;
+  modifies FreeCount, MaxSlotUsed;
+  requires (FreeCount >= 0) and (FreeCount <= Length(FreeSlots));
+  requires forall i in 0..FreeCount - 1:
+    (FreeSlots[i] >= 0) and (FreeSlots[i] < MAX_PLAYERS_CAP);
+  ensures (FreeCount >= 0) and (FreeCount <= Length(FreeSlots));
+  ensures (Result = -1) implies ((old(FreeCount) = 0) and (FreeCount = 0));
+  ensures (Result <> -1) implies ((FreeCount = old(FreeCount) - 1) and
+    (Result >= 0) and (Result < MAX_PLAYERS_CAP) and (MaxSlotUsed >= Result));
 begin
   if FreeCount = 0 then Exit(-1);
   Dec(FreeCount);
@@ -771,6 +794,9 @@ end;
 { True if grid entry K (built last tick) still refers to the same welcomed
   player. Between ticks a slot can be freed or reused by a new, unwelcomed one. }
 function GridEntryLive(K: Integer): Boolean; inline;
+  requires (K >= 0) and (K < MAX_PLAYERS_CAP);
+  requires (GridSlot[K] >= 0) and (GridSlot[K] < MAX_PLAYERS_CAP);
+  ensures Result = (LiveId[GridSlot[K]] = GridId[K]);
 begin
   Result := LiveId[GridSlot[K]] = GridId[K];
 end;
