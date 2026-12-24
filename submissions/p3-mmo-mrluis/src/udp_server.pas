@@ -342,12 +342,43 @@ var
   Tick: UInt32 = 0;
   SpawnRng: TSplitMix64;
 
+  { Overload valve, off unless P3MMO_SKIP_LATE_MS is set (challenge issue #21).
+    A tick that starts at least SkipAfterMs late is simulated but not sent:
+    every player misses that one TICK_END and the loop is back on schedule.
+    A token bucket in thousandths of a token caps it at 0.3% of ticks
+    (3 per tick, 1000 per skip, burst of 3 skips), never two in a row, so a
+    reply waiting in a resend queue is delayed one tick at most. }
+  SkipAfterMs: UInt64 = 0;
+  SkipTokens: Integer = 0;
+  SkipPrevSilent: Boolean = False;
+  SilentTicks: UInt64 = 0;
+
+const
+  SKIP_TOKENS_PER_TICK = 3;
+  SKIP_TOKEN_COST = 1000;
+  SKIP_TOKEN_MAX = 3000;
+
 function NowMs: UInt64;
 var
   Ts: TTimeSpec;
 begin
   c_clock_gettime(CLOCK_MONOTONIC, @Ts);
   Result := UInt64(Ts.tv_sec) * 1000 + UInt64(Ts.tv_nsec div 1000000);
+end;
+
+{ Called once per tick, before it runs, with how late it starts. }
+function SkipThisTick(LateMs: UInt64): Boolean;
+begin
+  Result := False;
+  if SkipAfterMs = 0 then Exit;
+  Inc(SkipTokens, SKIP_TOKENS_PER_TICK);
+  if SkipTokens > SKIP_TOKEN_MAX then SkipTokens := SKIP_TOKEN_MAX;
+  if (not SkipPrevSilent) and (LateMs >= SkipAfterMs) and (SkipTokens >= SKIP_TOKEN_COST) then
+  begin
+    Dec(SkipTokens, SKIP_TOKEN_COST);
+    Result := True;
+  end;
+  SkipPrevSilent := Result;
 end;
 
 procedure SleepUntilMs(TargetMs: UInt64);
@@ -2404,11 +2435,13 @@ var
 {$IFDEF LINUX}
   MtuDisc: Integer;
 {$ENDIF}
-  StartMs, NextTickMs, Now: UInt64;
+  StartMs, NextTickMs, Now, DueMs, LateMs: UInt64;
   Tmp: array[0..63] of Byte;
   FLen: Integer;
+  Silent: Boolean;
 begin
   InitServerState(Cfg);
+  SkipAfterMs := UInt64(StrToIntDef(GetEnvironmentVariable('P3MMO_SKIP_LATE_MS'), 0));
 
   SetLength(Sockets, Cfg.NumPorts);
   { The kernel caps these at net.core.rmem_max / wmem_max (16 MB after
@@ -2442,6 +2475,8 @@ begin
     Cfg.BasePort + Cfg.NumPorts - 1, ' (udp) | io threads ', Length(Sockets),
     ' | workers ', NumWorkers, ' | hotspot seed ', Cfg.HotspotSeed,
     ' | rcvbuf ', GotRcv div 1024, ' KB sndbuf ', GotSnd div 1024, ' KB');
+  if SkipAfterMs > 0 then
+    WriteLn('skip-late: on, ticks starting >= ', SkipAfterMs, ' ms late may go unsent (cap 0.3%)');
   Flush(Output);
 
   StartMs := NowMs;
@@ -2449,8 +2484,11 @@ begin
 
   while True do
   begin
-    NextTickMs := StartMs + UInt64(Tick + 1) * TICK_MS;
+    DueMs := StartMs + UInt64(Tick) * TICK_MS;
+    NextTickMs := DueMs + TICK_MS;
     Now := NowMs;
+    if Now > DueMs then LateMs := Now - DueMs else LateMs := 0;
+    Silent := SkipThisTick(LateMs);
 
     { 1. Drain incoming UDP packets }
     DrainSockets(Now);
@@ -2479,8 +2517,17 @@ begin
     { 4. Fused idle-drop, pulse-flash, leaderboard & spatial grid build }
     PrepareTickGrid(Now, (Tick > 0) and ((Tick mod 100) = 0));
 
-    { 5. Parallel visibility + send snapshots }
-    if MaxSlotUsed >= 0 then
+    { 5. Parallel visibility + send snapshots. A silent tick sends nothing:
+      reliable frames stay in each player's resend queue, the leaderboard
+      stays pending, and the visibility marks still hold what each player
+      last received, so the next tick picks everything up. }
+    if Silent then
+    begin
+      Inc(SilentTicks);
+      WriteLn('skip-late: tick ', Tick, ' unsent (started ', LateMs, ' ms late, ', SilentTicks, ' so far)');
+      Flush(Output);
+    end
+    else if MaxSlotUsed >= 0 then
     begin
       c_pthread_mutex_lock(@WorkMutex[0]);
       WorkNextUnit := 0;
@@ -2491,7 +2538,8 @@ begin
         c_pthread_cond_wait(@WorkDoneCond[0], @WorkMutex[0]);
       c_pthread_mutex_unlock(@WorkMutex[0]);
     end;
-    LeaderboardPending := False;
+    if not Silent then
+      LeaderboardPending := False;
 
     Inc(Tick);
     SleepUntilMs(NextTickMs);
