@@ -399,6 +399,9 @@ var
     lock, as before. Otherwise the workers read the sockets at the start of
     each tick, a port at a time (no extra threads to preempt them) }
   IoThreadsOn: Boolean = False;
+  { P3MMO_UNITS=port: work units ordered port by port (all of port 0 first),
+    as before. Otherwise they alternate across the ports }
+  UnitsByPort: Boolean = False;
   JoinTickOf: array[0..MAX_PLAYERS_CAP - 1] of UInt32;
   SurveyNext: array[0..MAX_PLAYERS_CAP - 1] of UInt32;
   SurveyLast: array[0..MAX_PLAYERS_CAP - 1] of UInt32;
@@ -1782,8 +1785,9 @@ end;
 
 procedure PrepareTickGrid(Now: UInt64; NeedLb: Boolean);
 var
-  I, J, Limit, Cx, Cy, Cell, Acc, K, TopCount, Pos, BodyLen, P: Integer;
+  I, J, Limit, Cx, Cy, Cell, Acc, K, TopCount, Pos, BodyLen, P, R: Integer;
   Rp: PByte;
+  Added: Boolean;
   TopSlots: array[0..4] of Integer;
   S: UInt64;
 begin
@@ -1898,21 +1902,51 @@ begin
 
   { Cut each port's run of players into work units }
   WorkUnitCount := 0;
-  Acc := 0;
-  for P := 0 to High(PortCounts) do
+  if UnitsByPort then
   begin
-    K := Acc;
-    while K < Acc + PortCounts[P] do
+    { All of port 0's units, then port 1's, ... }
+    Acc := 0;
+    for P := 0 to High(PortCounts) do
     begin
-      WorkUnitStart[WorkUnitCount] := K;
-      J := K + WORK_UNIT_SIZE - 1;
-      if J > Acc + PortCounts[P] - 1 then J := Acc + PortCounts[P] - 1;
-      WorkUnitEnd[WorkUnitCount] := J;
-      WorkUnitPort[WorkUnitCount] := P;
-      Inc(WorkUnitCount);
-      K := J + 1;
+      K := Acc;
+      while K < Acc + PortCounts[P] do
+      begin
+        WorkUnitStart[WorkUnitCount] := K;
+        J := K + WORK_UNIT_SIZE - 1;
+        if J > Acc + PortCounts[P] - 1 then J := Acc + PortCounts[P] - 1;
+        WorkUnitEnd[WorkUnitCount] := J;
+        WorkUnitPort[WorkUnitCount] := P;
+        Inc(WorkUnitCount);
+        K := J + 1;
+      end;
+      Inc(Acc, PortCounts[P]);
     end;
-    Inc(Acc, PortCounts[P]);
+  end
+  else
+  begin
+    { Round-robin over the ports: port 0's first unit, port 1's first, ...,
+      then the second units. The workers take units in order, so at any
+      moment they send on different sockets instead of all on one.
+      PortCursor[P] is the end of port P's run here. }
+    R := 0;
+    repeat
+      Added := False;
+      for P := 0 to High(PortCounts) do
+      begin
+        K := PortCursor[P] - PortCounts[P] + R * WORK_UNIT_SIZE;
+        if K < PortCursor[P] then
+        begin
+          J := K + WORK_UNIT_SIZE - 1;
+          if J > PortCursor[P] - 1 then J := PortCursor[P] - 1;
+          WorkUnitStart[WorkUnitCount] := K;
+          WorkUnitEnd[WorkUnitCount] := J;
+          WorkUnitPort[WorkUnitCount] := P;
+          Inc(WorkUnitCount);
+          Added := True;
+        end;
+      end;
+      Inc(R);
+    until not Added;
   end;
 end;
 
@@ -3474,6 +3508,9 @@ begin
   ParseTxProbe(GetEnvironmentVariable('P3MMO_TXPROBE'));
   SurveyMode := GetEnvironmentVariable('P3MMO_SURVEY') <> '0';
   IoThreadsOn := GetEnvironmentVariable('P3MMO_IOTHREADS') = '1';
+  UnitsByPort := GetEnvironmentVariable('P3MMO_UNITS') = 'port';
+  if UnitsByPort then
+    WriteLn('work units: port by port (P3MMO_UNITS=port)');
 {$IFDEF LINUX}
   GsoMaxSegs := StrToIntDef(GetEnvironmentVariable('P3MMO_GSO_SEGS'), GSO_MAX_SEGS);
   if (GsoMaxSegs < 1) or (GsoMaxSegs > 64) then GsoMaxSegs := GSO_MAX_SEGS;
