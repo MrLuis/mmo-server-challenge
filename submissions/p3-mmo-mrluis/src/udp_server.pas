@@ -45,6 +45,7 @@ const
   MAX_RX_PKTS_PER_TICK = 256;     { per session, per tick (PROTOCOL.md) }
   MAX_RX_BYTES_PER_TICK = 262144; { 256 KB per session, per tick }
   MAX_INQ_PER_PORT = 16384;       { receive queue cap per port; excess is dropped }
+  RX_DIRECT_BATCH = 64;           { datagrams per recvmmsg when the workers read the sockets }
   MAX_REL_QUEUE   = 512;
   MAX_OOO_SLOTS   = 16;
 
@@ -132,6 +133,10 @@ const
   F_GETFL = 3;
   F_SETFL = 4;
   O_NONBLOCK = {$IFDEF DARWIN}$0004{$ELSE}$0800{$ENDIF};
+  { Per-call non-blocking. The direct reads rely on this, not on O_NONBLOCK:
+    fcntl is variadic, and on arm64 macOS a fixed-argument call passes its
+    third argument where fcntl doesn't look, so the flag is not set there }
+  MSG_DONTWAIT = {$IFDEF DARWIN}$80{$ELSE}$40{$ENDIF};
 
 function c_clock_gettime(clk_id: LongInt; tp: PTimeSpec): LongInt; cdecl; external 'c' name 'clock_gettime';
 function c_nanosleep(req, rem: PTimeSpec): LongInt; cdecl; external 'c' name 'nanosleep';
@@ -278,6 +283,9 @@ type
     TxCmsgs: array[0..TX_BATCH - 1] of TCmsgUdpSeg;
     { Message carries no reliable frame (only those may go to the TX probe) }
     TxStateOnly: array[0..TX_BATCH - 1] of Boolean;
+    { recvmmsg headers for this worker's share of the socket reads }
+    RxIovs: array[0..RX_DIRECT_BATCH - 1] of TIovec;
+    RxMsgs: array[0..RX_DIRECT_BATCH - 1] of TMmsghdr;
     ProbeThis: Boolean;
 {$ENDIF}
   end;
@@ -294,6 +302,7 @@ type
     InQ: array of TRxPacket;
     InCount: Integer;
     DrainQ: array of TRxPacket;
+    DrainCount: Integer;   { packets read into DrainQ this tick (no receive threads) }
   end;
 
 var
@@ -386,6 +395,10 @@ var
     4th tick, entering and leaving view take at most 3 ticks extra (4 allowed),
     and nothing beyond 155 is ever sent. }
   SurveyMode: Boolean = True;
+  { P3MMO_IOTHREADS=1: one receive thread per port queues packets under a
+    lock, as before. Otherwise the workers read the sockets at the start of
+    each tick, a port at a time (no extra threads to preempt them) }
+  IoThreadsOn: Boolean = False;
   JoinTickOf: array[0..MAX_PLAYERS_CAP - 1] of UInt32;
   SurveyNext: array[0..MAX_PLAYERS_CAP - 1] of UInt32;
   SurveyLast: array[0..MAX_PLAYERS_CAP - 1] of UInt32;
@@ -413,6 +426,9 @@ var
   WorkUnitCount: Integer = 0;
   WorkNextUnit: Integer = 0;
   WorkersDone: Integer = 0;
+  { What a dispatch asks of the workers: 0 = the tick's work units,
+    1 = read the sockets into the drain queues (WorkNextUnit counts ports) }
+  WorkPhase: Integer = 0;
 
   CookieSecret: UInt64;
   NextSessionId: UInt32 = 1;
@@ -1392,6 +1408,101 @@ begin
   Result := nil;
 end;
 
+{ Answer a HELLO with its cookie challenge (stateless) }
+procedure AnswerHello(SockIdx: Integer; Data: PByte; N: Int64; const Peer: TSockAddrIn);
+var
+  Reply: array[0..31] of Byte;
+  Nonce, Cookie: UInt64;
+  Pos: Integer;
+begin
+  if N < HELLO_MIN then Exit;
+  Nonce := ReadU64(Data, 1);
+  Cookie := ComputeCookie(Nonce, Peer);
+  Pos := 0;
+  WriteU8(@Reply[0], Pos, K_CHALLENGE);
+  WriteU64(@Reply[0], Pos, Nonce);
+  WriteU64(@Reply[0], Pos, Cookie);
+  c_sendto(Sockets[SockIdx], @Reply[0], Pos, 0, @Peer, SizeOf(TSockAddrIn));
+end;
+
+{ Read every datagram waiting on one socket straight into its drain queue:
+  no receive thread, no lock, no copy (the sockets are non-blocking). HELLO
+  gets its challenge here, as the receive threads did. Stops at
+  MAX_INQ_PER_PORT; anything more waits in the socket buffer for the next
+  tick. Returns the number of packets queued. }
+function PullSocket(SockIdx: Integer; var W: TWorkerScratch): Integer;
+var
+  Cnt, I, Want, NewCap, Kept: Integer;
+  N: Int64;
+  Q, D: PRxPacket;
+{$IFDEF LINUX}
+  Ret: LongInt;
+{$ELSE}
+  SrcLen: LongWord;
+{$ENDIF}
+begin
+  Cnt := 0;
+  while Cnt < MAX_INQ_PER_PORT do
+  begin
+    Want := RX_DIRECT_BATCH;
+    if Cnt + Want > MAX_INQ_PER_PORT then
+      Want := MAX_INQ_PER_PORT - Cnt;
+    if Cnt + Want > Length(PortRx[SockIdx].DrainQ) then
+    begin
+      NewCap := Length(PortRx[SockIdx].DrainQ) * 2;
+      if NewCap < Cnt + Want then NewCap := Cnt + Want;
+      SetLength(PortRx[SockIdx].DrainQ, NewCap);
+    end;
+{$IFDEF LINUX}
+    for I := 0 to Want - 1 do
+    begin
+      Q := @PortRx[SockIdx].DrainQ[Cnt + I];
+      W.RxIovs[I].iov_base := @Q^.Data[0];
+      W.RxMsgs[I].msg_hdr.msg_name := @Q^.Peer;
+      W.RxMsgs[I].msg_hdr.msg_namelen := SizeOf(TSockAddrIn);
+    end;
+    Ret := c_recvmmsg(Sockets[SockIdx], @W.RxMsgs[0], LongWord(Want), MSG_DONTWAIT, nil);
+    if Ret <= 0 then Break;
+    Kept := Cnt;
+    for I := 0 to Ret - 1 do
+    begin
+      N := Int64(W.RxMsgs[I].msg_len);
+      if N <= 0 then Continue;
+      Q := @PortRx[SockIdx].DrainQ[Cnt + I];
+      if Q^.Data[0] = K_HELLO then
+      begin
+        AnswerHello(SockIdx, @Q^.Data[0], N, Q^.Peer);
+        Continue;
+      end;
+      Q^.Len := Word(N);
+      if Kept <> Cnt + I then
+      begin
+        D := @PortRx[SockIdx].DrainQ[Kept];
+        D^.Peer := Q^.Peer;
+        D^.Len := Q^.Len;
+        Move(Q^.Data[0], D^.Data[0], N);
+      end;
+      Inc(Kept);
+    end;
+    Cnt := Kept;
+    if Ret < Want then Break;
+{$ELSE}
+    Q := @PortRx[SockIdx].DrainQ[Cnt];
+    SrcLen := SizeOf(TSockAddrIn);
+    N := c_recvfrom(Sockets[SockIdx], @Q^.Data[0], SizeOf(Q^.Data), MSG_DONTWAIT, @Q^.Peer, @SrcLen);
+    if N <= 0 then Break;
+    if Q^.Data[0] = K_HELLO then
+    begin
+      AnswerHello(SockIdx, @Q^.Data[0], N, Q^.Peer);
+      Continue;
+    end;
+    Q^.Len := Word(N);
+    Inc(Cnt);
+{$ENDIF}
+  end;
+  Result := Cnt;
+end;
+
 procedure InitIoThreads;
 var
   I, N: Integer;
@@ -1408,8 +1519,29 @@ begin
     SetLength(PortRx[I].DrainQ, 512);
     PortRx[I].InCount := 0;
     IoThreadIds[I] := I;
-    c_pthread_create(IoThreads[I], nil, @IoThreadLoop, @IoThreadIds[I]);
+    if IoThreadsOn then
+      c_pthread_create(IoThreads[I], nil, @IoThreadLoop, @IoThreadIds[I]);
   end;
+  if IoThreadsOn then
+    WriteLn('rx: one receive thread per port (P3MMO_IOTHREADS=1)')
+  else
+    WriteLn('rx: read by the workers at the start of each tick, no receive threads');
+end;
+
+{ Read all sockets in parallel: the workers take a port at a time
+  (WorkPhase 1), and DrainSockets then processes the queues in port order }
+procedure PullAllSockets;
+begin
+  c_pthread_mutex_lock(@WorkMutex[0]);
+  WorkPhase := 1;
+  WorkNextUnit := 0;
+  WorkersDone := 0;
+  Inc(WorkGen);
+  c_pthread_cond_broadcast(@WorkStartCond[0]);
+  while WorkersDone < NumWorkers do
+    c_pthread_cond_wait(@WorkDoneCond[0], @WorkMutex[0]);
+  WorkPhase := 0;
+  c_pthread_mutex_unlock(@WorkMutex[0]);
 end;
 
 procedure DrainSockets(Now: UInt64);
@@ -1427,18 +1559,25 @@ var
   RelLen, ULen: Word;
   Progress: Boolean;
 begin
+  if not IoThreadsOn then
+    PullAllSockets;
   for SockIdx := 0 to High(Sockets) do
   begin
-    c_pthread_mutex_lock(@PortRx[SockIdx].Mutex[0]);
-    QCount := PortRx[SockIdx].InCount;
-    if QCount > 0 then
+    if not IoThreadsOn then
+      QCount := PortRx[SockIdx].DrainCount
+    else
     begin
-      TmpQ := PortRx[SockIdx].InQ;
-      PortRx[SockIdx].InQ := PortRx[SockIdx].DrainQ;
-      PortRx[SockIdx].DrainQ := TmpQ;
-      PortRx[SockIdx].InCount := 0;
+      c_pthread_mutex_lock(@PortRx[SockIdx].Mutex[0]);
+      QCount := PortRx[SockIdx].InCount;
+      if QCount > 0 then
+      begin
+        TmpQ := PortRx[SockIdx].InQ;
+        PortRx[SockIdx].InQ := PortRx[SockIdx].DrainQ;
+        PortRx[SockIdx].DrainQ := TmpQ;
+        PortRx[SockIdx].InCount := 0;
+      end;
+      c_pthread_mutex_unlock(@PortRx[SockIdx].Mutex[0]);
     end;
-    c_pthread_mutex_unlock(@PortRx[SockIdx].Mutex[0]);
 
     for QIdx := 0 to QCount - 1 do
     begin
@@ -2835,7 +2974,7 @@ function WorkerLoop(Arg: Pointer): Pointer; cdecl;
 var
   WId: Integer;
   MyGen: UInt32;
-  U, K: Integer;
+  U, K, Phase: Integer;
   BusyT0: UInt64;
 {$IFDEF LINUX}
   P, I: Integer;
@@ -2858,7 +2997,30 @@ begin
     while WorkGen = MyGen do
       c_pthread_cond_wait(@WorkStartCond[0], @WorkMutex[0]);
     MyGen := WorkGen;
+    Phase := WorkPhase;
     c_pthread_mutex_unlock(@WorkMutex[0]);
+    if Phase = 1 then
+    begin
+      { Socket reads: one port at a time until all are taken }
+      while True do
+      begin
+        c_pthread_mutex_lock(@WorkMutex[0]);
+        U := WorkNextUnit;
+        if U < Length(Sockets) then
+          Inc(WorkNextUnit)
+        else
+          U := -1;
+        c_pthread_mutex_unlock(@WorkMutex[0]);
+        if U < 0 then Break;
+        PortRx[U].DrainCount := PullSocket(U, WorkerScratch[WId]);
+      end;
+      c_pthread_mutex_lock(@WorkMutex[0]);
+      Inc(WorkersDone);
+      if WorkersDone = NumWorkers then
+        c_pthread_cond_signal(@WorkDoneCond[0]);
+      c_pthread_mutex_unlock(@WorkMutex[0]);
+      Continue;
+    end;
     BusyT0 := NowUs;
 
     while True do
@@ -2939,7 +3101,7 @@ end;
 
 procedure InitWorkerPool;
 var
-  I: Integer;
+  I{$IFDEF LINUX}, K{$ENDIF}: Integer;
 begin
   InitNearBits;
   c_pthread_mutex_init(@WorkMutex[0], nil);
@@ -2953,7 +3115,16 @@ begin
   SetLength(WorkUnitPort, I);
 {$IFDEF LINUX}
   for I := 0 to NumWorkers - 1 do
+  begin
     InitTxMsgs(WorkerScratch[I]);
+    for K := 0 to RX_DIRECT_BATCH - 1 do
+    begin
+      FillChar(WorkerScratch[I].RxMsgs[K], SizeOf(TMmsghdr), 0);
+      WorkerScratch[I].RxMsgs[K].msg_hdr.msg_iov := @WorkerScratch[I].RxIovs[K];
+      WorkerScratch[I].RxMsgs[K].msg_hdr.msg_iovlen := 1;
+      WorkerScratch[I].RxIovs[K].iov_len := DGRAM_MAX + 64;
+    end;
+  end;
 {$ENDIF}
   for I := 0 to NumWorkers - 1 do
   begin
@@ -3302,6 +3473,7 @@ begin
   TickLogUs := UInt64(StrToIntDef(GetEnvironmentVariable('P3MMO_TICKLOG'), 0)) * 1000;
   ParseTxProbe(GetEnvironmentVariable('P3MMO_TXPROBE'));
   SurveyMode := GetEnvironmentVariable('P3MMO_SURVEY') <> '0';
+  IoThreadsOn := GetEnvironmentVariable('P3MMO_IOTHREADS') = '1';
 {$IFDEF LINUX}
   GsoMaxSegs := StrToIntDef(GetEnvironmentVariable('P3MMO_GSO_SEGS'), GSO_MAX_SEGS);
   if (GsoMaxSegs < 1) or (GsoMaxSegs > 64) then GsoMaxSegs := GSO_MAX_SEGS;
@@ -3336,7 +3508,7 @@ begin
   c_getsockopt(Sockets[0], SOL_SOCKET, SO_SNDBUF, @GotSnd, @OptLen);
 
   WriteLn('p3-mmo server listening on ', Cfg.BindAddr, ':', Cfg.BasePort, '-',
-    Cfg.BasePort + Cfg.NumPorts - 1, ' (udp) | io threads ', Length(Sockets),
+    Cfg.BasePort + Cfg.NumPorts - 1, ' (udp) | io threads ', Ord(IoThreadsOn) * Length(Sockets),
     ' | workers ', NumWorkers, ' | hotspot seed ', Cfg.HotspotSeed,
     ' | rcvbuf ', GotRcv div 1024, ' KB sndbuf ', GotSnd div 1024, ' KB');
   if Cfg.TerrainPath <> '' then
@@ -3396,6 +3568,7 @@ begin
     else if MaxSlotUsed >= 0 then
     begin
       c_pthread_mutex_lock(@WorkMutex[0]);
+      WorkPhase := 0;
       WorkNextUnit := 0;
       WorkersDone := 0;
 {$IFDEF LINUX}
