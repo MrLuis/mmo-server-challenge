@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Formal verification of the routines that carry contracts (requires /
 # ensures), with `p3 verify` and an SMT solver (z3 or cvc5 on the PATH).
-# Needs a p3 newer than 0.1.5-rc.1 (built from source, or the next release):
-# 0.1.5-rc.1 cannot follow typecasts such as Integer(x), which SessMapGet and
+# Needs p3 0.1.5-rc.2 or later (the version install.sh pins): 0.1.5-rc.1
+# cannot follow typecasts such as Integer(x), which SessMapGet and
 # RollUseOutcome use. Development only: not part of install.sh, build.sh or
 # run.sh, and the release build compiles the contracts out.
 #
@@ -22,7 +22,7 @@ if [ -z "$P3_BIN" ]; then
 fi
 USAGE="$("$P3_BIN" verify 2>&1 || true)"
 if [[ "$USAGE" != *"usage: p3 verify"* ]]; then
-  echo "verify.sh: $("$P3_BIN" --version | head -1) has no 'verify' command (needs a p3 newer than 0.1.5-rc.1)" >&2
+  echo "verify.sh: $("$P3_BIN" --version | head -1) has no 'verify' command (needs p3 0.1.5-rc.2 or later)" >&2
   exit 2
 fi
 
