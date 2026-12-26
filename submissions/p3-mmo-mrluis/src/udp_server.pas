@@ -13,6 +13,7 @@ type
     BasePort: Word;
     NumPorts: Word;
     HotspotSeed: UInt64;
+    TerrainPath: string; { '' = the open map }
   end;
 
 procedure RunServer(const Cfg: TServerConfig);
@@ -28,9 +29,15 @@ const
   { Session and peer-nonce hash tables: a power of two, indexed with and SessMapMask }
   SESS_MAP_SIZE = 65536;
   SessMapMask = SESS_MAP_SIZE - 1;
+  INFO_STRIDE = 32; { bytes per slot in InfoFrames }
   MAX_WORKERS     = 16;
   MAX_PORTS       = 16;
   TX_BATCH        = 64;
+  GSO_OFF_STREAK  = 16;
+  { Most DGRAM_MAX segments in one GSO message: a UDP payload is at most
+    65507 bytes (65535 minus the IP and UDP headers), and 46 * 1400 = 64400.
+    A larger message is refused with EMSGSIZE. }
+  GSO_MAX_SEGS    = 65507 div DGRAM_MAX;
   WORK_UNIT_SIZE  = TX_BATCH; { players of one port per work unit: one full sendmmsg }
   RESEND_TICKS    = 5;
   IDLE_TIMEOUT_MS = 5000;
@@ -61,6 +68,7 @@ type
   PInteger = ^Integer;
   PUInt32 = ^UInt32;
   PUInt64 = ^UInt64;
+  PSingle = ^Single;
 
   TPollFd = record
     fd: LongInt;
@@ -88,6 +96,7 @@ type
     iov_base: Pointer;
     iov_len: UInt64;
   end;
+  TIovecPtr = ^TIovec;
 
   TMsghdr = record
     msg_name: Pointer;
@@ -239,15 +248,37 @@ type
     CurStamp: UInt32;
     { This tick's STATE records, already in wire format (13 bytes each) }
     StateBytes: array of Byte;
+    { Near-tick hits (grid entries) of the row being scanned }
+    Hits: array of Integer;
     LeaveScratch: array of UInt32;
-    OutDgrams: array of TByteBuf;
+    { Outgoing datagrams, written in place at a DGRAM_MAX stride: a player's
+      datagrams are consecutive, so each GSO message is one slice of it.
+      Pending messages hold offsets (TxOffs), turned into pointers when sent,
+      so the arena may grow while they wait. Reset when nothing is pending. }
+    Arena: array of Byte;
+    ArenaPos: Integer;
+    { The pending batch: TxCount messages, all for socket TxPort. Work units
+      are cut per port and flushed at their end, so one batch per worker is
+      enough; a player of another port flushes the batch first. }
+    TxCount, TxPort: Integer;
+    { Tick log counters (P3MMO_TICKLOG), summed and cleared by the main thread }
+    StNewVis, StLeaves, StStates, StMsgs, StEagain, StDropped: Integer;
+    StSendUs, StBusyUs: UInt64;
+    StSendBytes, StProbeUs, StProbeBytes: UInt64;
+    { GSO messages refused in a row, and in all (see GsoDisabled) }
+    GsoFailStreak, GsoFallbacks: Integer;
+    StProbeMsgs: Integer;
 {$IFDEF LINUX}
-    TxCounts: array[0..MAX_PORTS - 1] of Integer;
-    TxBufs: array[0..MAX_PORTS - 1, 0..TX_BATCH - 1] of array of Byte;
-    TxPeers: array[0..MAX_PORTS - 1, 0..TX_BATCH - 1] of TSockAddrIn;
-    TxIovs: array[0..MAX_PORTS - 1, 0..TX_BATCH - 1] of TIovec;
-    TxMsgs: array[0..MAX_PORTS - 1, 0..TX_BATCH - 1] of TMmsghdr;
-    TxCmsgs: array[0..MAX_PORTS - 1, 0..TX_BATCH - 1] of TCmsgUdpSeg;
+    { Entry C's header points at TxPeers[C] and TxIovs[C], and its GSO
+      control at TxCmsgs[C]; set once (InitTxMsgs), not per message }
+    TxOffs: array[0..TX_BATCH - 1] of Integer;
+    TxPeers: array[0..TX_BATCH - 1] of TSockAddrIn;
+    TxIovs: array[0..TX_BATCH - 1] of TIovec;
+    TxMsgs: array[0..TX_BATCH - 1] of TMmsghdr;
+    TxCmsgs: array[0..TX_BATCH - 1] of TCmsgUdpSeg;
+    { Message carries no reliable frame (only those may go to the TX probe) }
+    TxStateOnly: array[0..TX_BATCH - 1] of Boolean;
+    ProbeThis: Boolean;
 {$ENDIF}
   end;
 
@@ -289,8 +320,14 @@ var
   { SoA movement & flat counting-sort spatial grid }
   UseAvx2: Boolean = False;
 {$IFDEF LINUX}
-  { Set once by a worker if the kernel rejects UDP_SEGMENT; never cleared }
+  { Set if the kernel refuses GSO_OFF_STREAK GSO messages in a row on one
+  worker (it has no UDP_SEGMENT); a single refused message only falls back
+  for itself. Never cleared. }
   GsoDisabled: Boolean = False;
+  GsoFallbackLogged: Boolean = False;
+  { Segments per GSO message; P3MMO_GSO_SEGS (1..64) overrides it, for
+    testing the per-message fallback with oversized messages }
+  GsoMaxSegs: Integer = GSO_MAX_SEGS;
 {$ENDIF}
   LeaderboardPending: Boolean = False;
   LeaderboardLen: Integer = 0;
@@ -304,6 +341,19 @@ var
     A compact copy (128 KB, stays in cache) of what the grid scans for chat and
     pulse check, instead of reading the large TPlayer record. }
   LiveId: array[0..MAX_PLAYERS_CAP - 1] of UInt32;
+  { Terrain layer of each slot (a copy of Players[].Layer for the movement
+    pass), and how many players are off layer 0 }
+  LayerOf: array[0..MAX_PLAYERS_CAP - 1] of Byte;
+  { Each welcomed player's INFO frame, built once at HELLO, so a viewer who
+    sees them appear copies 8 + name bytes from this compact table instead of
+    reading their player record and name string (names are at most 16
+    characters, so a frame is at most 24 bytes) }
+  InfoFrames: array[0..MAX_PLAYERS_CAP * INFO_STRIDE - 1] of Byte;
+  InfoLen: array[0..MAX_PLAYERS_CAP - 1] of Byte;
+  NumOffLayer0: Integer = 0;
+  { Movement scratch: the players off layer 0 and where they stood }
+  OffSlots: array[0..MAX_PLAYERS_CAP - 1] of Integer;
+  OffX, OffY: array[0..MAX_PLAYERS_CAP - 1] of Single;
 
   CellCounts: array[0..GRID_CELLS - 1] of Integer;
   CellStart: array[0..GRID_CELLS - 1] of Integer;
@@ -313,6 +363,33 @@ var
   GridSlot: array[0..MAX_PLAYERS_CAP - 1] of Integer;
   GridId: array[0..MAX_PLAYERS_CAP - 1] of UInt32;
   GridFlags: array[0..MAX_PLAYERS_CAP - 1] of Byte;
+  { Tick the grid entry's player was welcomed (see the survey scheme) }
+  GridJoin: array[0..MAX_PLAYERS_CAP - 1] of UInt32;
+  { Each grid entry's STATE record, ready in wire format (13 bytes, in grid
+    order), so a hit is a copy and consecutive hits one Move. 16 spare bytes:
+    a single record is copied as two 8-byte words. }
+  GridRec: array[0..MAX_PLAYERS_CAP * STATE_REC_SIZE + 15] of Byte;
+  { Each slot's grid entry this tick, and the latest join tick in the grid }
+  PlayerGridK: array[0..MAX_PLAYERS_CAP - 1] of Integer;
+  GridLastJoin: UInt32 = 0;
+  { Set bits of each byte, ascending, and how many: a distance mask becomes
+    up to 8 hit indices with 8 stores and no branch per hit }
+  NearBits: array[0..255, 0..7] of Byte;
+  NearCnt: array[0..255] of Byte;
+  { Survey scheme (P3MMO_SURVEY, on by default). A viewer's full visibility
+    pass (up to 155 units: INFO, LEAVE, far and near records) runs every 4th
+    tick, staggered by when the viewer joined; on the 3 ticks between, only
+    the cells within 50 units are scanned and their records sent. Movement is
+    at most 5 units a tick, so anyone within 50 now was within 80 at the last
+    survey and is already in view, unless welcomed since: those are looked up
+    among the entries added since the survey. Far records still go out every
+    4th tick, entering and leaving view take at most 3 ticks extra (4 allowed),
+    and nothing beyond 155 is ever sent. }
+  SurveyMode: Boolean = True;
+  JoinTickOf: array[0..MAX_PLAYERS_CAP - 1] of UInt32;
+  SurveyNext: array[0..MAX_PLAYERS_CAP - 1] of UInt32;
+  SurveyLast: array[0..MAX_PLAYERS_CAP - 1] of UInt32;
+  VisAtSurvey: array[0..MAX_PLAYERS_CAP - 1] of Integer;
 
   { Worker pool & per-worker scratch buffers }
   NumWorkers: Integer = 1;
@@ -354,11 +431,28 @@ var
   SkipTokens: Integer = 0;
   SkipPrevSilent: Boolean = False;
   SilentTicks: UInt64 = 0;
+  { Tick log: a line for every tick slower than TickLogUs (P3MMO_TICKLOG=<ms>) }
+  TickLogUs: UInt64 = 0;
+  TickRxPkts: Integer = 0;
+  { TX probe (P3MMO_TXPROBE=a.b.c.d:port:every): every Nth tick, the first
+    work unit of port 0 sends its state-only messages to that address instead,
+    out of a real NIC, to time the send path without loopback's receive work }
+  ProbeEvery: Integer = 0;
+  ProbeAddr: TSockAddrIn;
+  ProbeUnit: Integer = -1;
 
 const
   SKIP_TOKENS_PER_TICK = 3;
   SKIP_TOKEN_COST = 1000;
   SKIP_TOKEN_MAX = 3000;
+
+function NowUs: UInt64;
+var
+  Ts: TTimeSpec;
+begin
+  c_clock_gettime(CLOCK_MONOTONIC, @Ts);
+  Result := UInt64(Ts.tv_sec) * 1000000 + UInt64(Ts.tv_nsec div 1000);
+end;
 
 function NowMs: UInt64;
 var
@@ -430,6 +524,7 @@ end;
 
 procedure InitServerState(const Cfg: TServerConfig);
 var
+  TerrainErr: string;
   I, Sz: Integer;
   Cpus: Int64;
 {$IFDEF LINUX}
@@ -489,8 +584,12 @@ begin
     SetLength(WorkerScratch[I].Mark, MAX_PLAYERS_CAP);
     WorkerScratch[I].CurStamp := 0;
     SetLength(WorkerScratch[I].StateBytes, 1024 * STATE_REC_SIZE);
+    SetLength(WorkerScratch[I].Hits, 1024);
     SetLength(WorkerScratch[I].LeaveScratch, 1024);
-    SetLength(WorkerScratch[I].OutDgrams, 64);
+    SetLength(WorkerScratch[I].Arena, 256 * DGRAM_MAX);
+    WorkerScratch[I].ArenaPos := 0;
+    WorkerScratch[I].TxCount := 0;
+    WorkerScratch[I].TxPort := -1;
   end;
 
   Sz := SESS_MAP_SIZE;
@@ -511,6 +610,12 @@ begin
   if c_getentropy(@CookieSecret, SizeOf(CookieSecret)) <> 0 then
     CookieSecret := Mix64(NowMs xor Cfg.HotspotSeed xor UInt64($A5A5A5A55A5A5A5A));
   SplitMixInit(SpawnRng, Cfg.HotspotSeed xor UInt64($123456789ABCDEF0));
+  TerrainErr := TerrainLoad(Cfg.TerrainPath);
+  if TerrainErr <> '' then
+  begin
+    WriteLn(TerrainErr);
+    Halt(1);
+  end;
   HotspotInit(Hotspot, Cfg.HotspotSeed);
   FillChar(CellCounts[0], SizeOf(CellCounts), 0);
 end;
@@ -675,6 +780,9 @@ begin
   Players[Slot].Active := False;
   Players[Slot].Welcomed := False;
   LiveId[Slot] := 0;
+  if LayerOf[Slot] <> 0 then Dec(NumOffLayer0);
+  LayerOf[Slot] := 0;
+  Players[Slot].Layer := 0;
   Players[Slot].DropRequested := False;
   NormDx[Slot] := 0.0;
   NormDy[Slot] := 0.0;
@@ -692,16 +800,33 @@ begin
     Dec(MaxSlotUsed);
 end;
 
+{ Double a full resend queue, oldest first. Kept out of AllocReliableBuf:
+  its local dynamic array needs an exception frame (_setjmp), which would
+  otherwise be set up on every call of that hot routine. }
+procedure GrowRelOut(Slot: Integer);
+var
+  OldCap, I: Integer;
+  NewArr: array of TRelOut;
+begin
+  OldCap := Length(Players[Slot].RelOut);
+  SetLength(NewArr, OldCap * 2);
+  for I := 0 to Players[Slot].RelCount - 1 do
+    NewArr[I] := Players[Slot].RelOut[(Players[Slot].RelHead + I) and (OldCap - 1)];
+  Players[Slot].RelOut := NewArr;
+  Players[Slot].RelHead := 0;
+end;
+
+{ The queue's capacity is a power of two (16, doubled when full), so ring
+  positions wrap with a mask. }
 function AllocReliableBuf(Slot: Integer; Len: Integer): PByte;
 var
-  Tail, LastTail, OldCap, NewCap, I, Idx, OldLen: Integer;
-  NewArr: array of TRelOut;
+  Tail, LastTail, OldCap, OldLen: Integer;
 begin
   if (Len <= 0) or (Len > REL_MAX) then Exit(nil);
   OldCap := Length(Players[Slot].RelOut);
   if (OldCap > 0) and (Players[Slot].RelCount > 0) then
   begin
-    LastTail := (Players[Slot].RelHead + Players[Slot].RelCount - 1) mod OldCap;
+    LastTail := (Players[Slot].RelHead + Players[Slot].RelCount - 1) and (OldCap - 1);
     if Players[Slot].RelOut[LastTail].NeverSent and
        (Integer(Players[Slot].RelOut[LastTail].Len) + Len <= REL_MAX) then
     begin
@@ -724,18 +849,10 @@ begin
   end
   else if Players[Slot].RelCount = OldCap then
   begin
-    NewCap := OldCap * 2;
-    SetLength(NewArr, NewCap);
-    for I := 0 to Players[Slot].RelCount - 1 do
-    begin
-      Idx := (Players[Slot].RelHead + I) mod OldCap;
-      NewArr[I] := Players[Slot].RelOut[Idx];
-    end;
-    Players[Slot].RelOut := NewArr;
-    Players[Slot].RelHead := 0;
-    OldCap := NewCap;
+    GrowRelOut(Slot);
+    OldCap := OldCap * 2;
   end;
-  Tail := (Players[Slot].RelHead + Players[Slot].RelCount) mod OldCap;
+  Tail := (Players[Slot].RelHead + Players[Slot].RelCount) and (OldCap - 1);
   Players[Slot].RelOut[Tail].Seq := Players[Slot].RelNext;
   Inc(Players[Slot].RelNext);
   Players[Slot].RelOut[Tail].Len := Word(Len);
@@ -766,7 +883,7 @@ begin
   begin
     if Players[Slot].RelOut[Players[Slot].RelHead].Seq < AckSeq then
     begin
-      Players[Slot].RelHead := (Players[Slot].RelHead + 1) mod Cap;
+      Players[Slot].RelHead := (Players[Slot].RelHead + 1) and (Cap - 1);
       Dec(Players[Slot].RelCount);
     end
     else
@@ -799,6 +916,36 @@ function GridEntryLive(K: Integer): Boolean; inline;
   ensures Result = (LiveId[GridSlot[K]] = GridId[K]);
 begin
   Result := LiveId[GridSlot[K]] = GridId[K];
+end;
+
+const
+  { New players appear at least this far from the hotspot, so a joiner never
+    lands in the densest crowd (the spawn point is the game's choice). }
+  SPAWN_HOTSPOT_CLEAR = 600.0;
+  SPAWN_TRIES = 64;
+
+{ A spawn point on a cell that allows layer 0, away from the hotspot when the
+  draws allow it }
+procedure SpawnPosition(out X, Y: Single);
+var
+  T: Integer;
+  Dx, Dy: Double;
+begin
+  for T := 1 to SPAWN_TRIES do
+  begin
+    X := Single(500.0 + 9000.0 * SplitMixDraw(SpawnRng));
+    Y := Single(500.0 + 9000.0 * SplitMixDraw(SpawnRng));
+    if not TerrainAllowedAt(X, Y, 0) then Continue;
+    Dx := X - Hotspot.X;
+    Dy := Y - Hotspot.Y;
+    if Dx * Dx + Dy * Dy >= SPAWN_HOTSPOT_CLEAR * SPAWN_HOTSPOT_CLEAR then Exit;
+  end;
+  { Rare: settle for any cell that allows layer 0 }
+  while not TerrainAllowedAt(X, Y, 0) do
+  begin
+    X := Single(500.0 + 9000.0 * SplitMixDraw(SpawnRng));
+    Y := Single(500.0 + 9000.0 * SplitMixDraw(SpawnRng));
+  end;
 end;
 
 procedure HandleClientFrame(Slot: Integer; Op: Byte; Payload: PByte; PayloadLen: Integer);
@@ -835,8 +982,7 @@ begin
           Players[Slot].PlayerId := NextPlayerId;
           Inc(NextPlayerId);
           Players[Slot].Name := SanitizeNamePtr(@Payload[1], NameLen, Players[Slot].PlayerId);
-          PosX[Slot] := Single(500.0 + 9000.0 * SplitMixDraw(SpawnRng));
-          PosY[Slot] := Single(500.0 + 9000.0 * SplitMixDraw(SpawnRng));
+          SpawnPosition(PosX[Slot], PosY[Slot]);
           NormDx[Slot] := 0.0;
           NormDy[Slot] := 0.0;
           Players[Slot].LastMoveSeq := 0;
@@ -852,8 +998,17 @@ begin
           Players[Slot].LastPulseTick := 0;
           Players[Slot].Layer := 0;
           Players[Slot].Flags := 0;
+          JoinTickOf[Slot] := Tick;
+          SurveyNext[Slot] := 0;
+          SurveyLast[Slot] := 0;
+          VisAtSurvey[Slot] := 0;
           Players[Slot].Welcomed := True;
           LiveId[Slot] := Players[Slot].PlayerId;
+          if 8 + Length(Players[Slot].Name) <= INFO_STRIDE then
+            InfoLen[Slot] := Byte(BuildInfoFrame(@InfoFrames[Slot * INFO_STRIDE],
+              Players[Slot].PlayerId, Players[Slot].Name))
+          else
+            InfoLen[Slot] := 0;
 
           FLen := BuildWelcomeFrame(@Tmp[0], Players[Slot].PlayerId, Tick, PosX[Slot], PosY[Slot], Players[Slot].Name);
           EnqueueReliable(Slot, @Tmp[0], FLen);
@@ -920,10 +1075,28 @@ begin
         if not Players[Slot].Welcomed then Exit;
         { Seq := ReadU32(Payload, 0); }
         Layer := ReadU8(Payload, 4);
-        if Layer <> 0 then
+        { The map is checked first (reason 16), then whether the layer is
+          free (17); our game unlocks no layer, so free is all there is.
+          The current layer is a harmless no-op. }
+        if Layer <> Players[Slot].Layer then
         begin
-          FLen := BuildRejectFrame(@Tmp[0], OP_LAYER, REJ_LAYER_CELL);
-          EnqueueReliable(Slot, @Tmp[0], FLen);
+          if not TerrainAllowedAt(PosX[Slot], PosY[Slot], Layer) then
+          begin
+            FLen := BuildRejectFrame(@Tmp[0], OP_LAYER, REJ_LAYER_CELL);
+            EnqueueReliable(Slot, @Tmp[0], FLen);
+          end
+          else if ((TerrainFree shr Layer) and 1) = 0 then
+          begin
+            FLen := BuildRejectFrame(@Tmp[0], OP_LAYER, REJ_LAYER_LOCKED);
+            EnqueueReliable(Slot, @Tmp[0], FLen);
+          end
+          else
+          begin
+            if (LayerOf[Slot] = 0) and (Layer <> 0) then Inc(NumOffLayer0)
+            else if (LayerOf[Slot] <> 0) and (Layer = 0) then Dec(NumOffLayer0);
+            Players[Slot].Layer := Layer;
+            LayerOf[Slot] := Layer;
+          end;
         end;
       end;
 
@@ -1341,6 +1514,7 @@ begin
                   Players[Slot].RxBytes := 0;
                 end;
                 Inc(Players[Slot].RxPkts);
+                Inc(TickRxPkts);
                 Inc(Players[Slot].RxBytes, N);
                 if (Players[Slot].RxPkts > MAX_RX_PKTS_PER_TICK) or
                    (Players[Slot].RxBytes > MAX_RX_BYTES_PER_TICK) then
@@ -1470,6 +1644,7 @@ end;
 procedure PrepareTickGrid(Now: UInt64; NeedLb: Boolean);
 var
   I, J, Limit, Cx, Cy, Cell, Acc, K, TopCount, Pos, BodyLen, P: Integer;
+  Rp: PByte;
   TopSlots: array[0..4] of Integer;
   S: UInt64;
 begin
@@ -1568,6 +1743,14 @@ begin
       GridSlot[K] := I;
       GridId[K] := Players[I].PlayerId;
       GridFlags[K] := Players[I].Flags;
+      GridJoin[K] := JoinTickOf[I];
+      if JoinTickOf[I] > GridLastJoin then GridLastJoin := JoinTickOf[I];
+      PlayerGridK[I] := K;
+      Rp := @GridRec[K * STATE_REC_SIZE];
+      PUInt32(Rp)^ := Players[I].PlayerId;
+      PSingle(@Rp[4])^ := PosX[I];
+      PSingle(@Rp[8])^ := PosY[I];
+      Rp[12] := Players[I].Flags;
       P := Players[I].SockIdx;
       WorkSlots[PortCursor[P]] := I;
       Inc(PortCursor[P]);
@@ -1595,88 +1778,214 @@ begin
 end;
 
 {$IFDEF LINUX}
+{ Point each batch entry at its own peer, iov and GSO control block; only
+  the control pointer and length change per message after this }
+procedure InitTxMsgs(var W: TWorkerScratch);
+var
+  C: Integer;
+begin
+  for C := 0 to TX_BATCH - 1 do
+  begin
+    FillChar(W.TxMsgs[C], SizeOf(TMmsghdr), 0);
+    W.TxMsgs[C].msg_hdr.msg_name := @W.TxPeers[C];
+    W.TxMsgs[C].msg_hdr.msg_namelen := SizeOf(TSockAddrIn);
+    W.TxMsgs[C].msg_hdr.msg_iov := @W.TxIovs[C];
+    W.TxMsgs[C].msg_hdr.msg_iovlen := 1;
+    W.TxCmsgs[C].cmsg_len := 18;
+    W.TxCmsgs[C].cmsg_level := SOL_UDP;
+    W.TxCmsgs[C].cmsg_type := UDP_SEGMENT;
+    W.TxCmsgs[C].seg_size := DGRAM_MAX;
+  end;
+end;
+
 { Send one GSO message as individual datagrams (fallback when the kernel
   refuses UDP_SEGMENT). Segments are DGRAM_MAX bytes, the last one shorter. }
 procedure SendMsgUnsegmented(SIdx, C: Integer; var W: TWorkerScratch);
 var
   Off, Total, Len: Integer;
+  Iov: TIovecPtr;
+  Base: PByte;
 begin
-  Total := Integer(W.TxIovs[SIdx, C].iov_len);
+  { The entry's own iov and peer: the probe may have reordered the entries }
+  Iov := TIovecPtr(W.TxMsgs[C].msg_hdr.msg_iov);
+  Base := PByte(Iov^.iov_base);
+  Total := Integer(Iov^.iov_len);
   Off := 0;
   while Off < Total do
   begin
     Len := Total - Off;
     if Len > DGRAM_MAX then Len := DGRAM_MAX;
-    c_sendto(Sockets[SIdx], @W.TxBufs[SIdx, C][Off], Len, 0,
-      @W.TxPeers[SIdx, C], SizeOf(TSockAddrIn));
+    c_sendto(Sockets[SIdx], @Base[Off], Len, 0,
+      W.TxMsgs[C].msg_hdr.msg_name, SizeOf(TSockAddrIn));
     Inc(Off, Len);
   end;
 end;
 
 procedure FlushTxBatch(SIdx: Integer; var W: TWorkerScratch);
 var
-  Done, Total, R, Err, Retries: Integer;
-  Pfd: TPollFd;
-begin
-  Total := W.TxCounts[SIdx];
-  Done := 0;
-  Retries := 0;
-  while Done < Total do
+  Total, R, K, ProbeN: Integer;
+  Tmp: TMmsghdr;
+  Reordered: Boolean;
+  T0, Bytes: UInt64;
+
+  { sendmmsg messages From..Till-1 of this port's batch }
+  procedure SendRange(From, Till: Integer);
+  var
+    Done, R, Err, Retries: Integer;
+    Pfd: TPollFd;
   begin
-    R := c_sendmmsg(Sockets[SIdx], @W.TxMsgs[SIdx, Done], LongWord(Total - Done), 0);
-    if R > 0 then
-    begin
-      Inc(Done, R);
-      Retries := 0;
-      Continue;
-    end;
-    Err := c_errno_location^;
-    if Err = EINTR then
-      Continue;
-    if Err = EAGAIN then
-    begin
-      { Send buffer full: wait briefly for room, then give up on the rest }
-      if Retries >= 4 then Break;
-      Inc(Retries);
-      Pfd.fd := Sockets[SIdx];
-      Pfd.events := POLLOUT;
-      Pfd.revents := 0;
-      c_poll(@Pfd, 1, 2);
-      Continue;
-    end;
-    { The kernel refused message Done (sendmmsg fails only on the first one).
-      If it was a GSO message, stop using GSO and send it datagram by datagram;
-      otherwise skip it. Either way, keep going with the rest of the batch. }
-    if W.TxMsgs[SIdx, Done].msg_hdr.msg_controllen <> 0 then
-    begin
-      GsoDisabled := True;
-      SendMsgUnsegmented(SIdx, Done, W);
-    end;
-    Inc(Done);
+    Done := From;
     Retries := 0;
+    while Done < Till do
+    begin
+      R := c_sendmmsg(Sockets[SIdx], @W.TxMsgs[Done], LongWord(Till - Done), 0);
+      if R > 0 then
+      begin
+        Inc(Done, R);
+        Retries := 0;
+        W.GsoFailStreak := 0;
+        Continue;
+      end;
+      Err := c_errno_location^;
+      if Err = EINTR then
+        Continue;
+      if Err = EAGAIN then
+      begin
+        { Send buffer full: wait briefly for room, then give up on the rest }
+        if Retries >= 4 then
+        begin
+          Inc(W.StDropped, Till - Done);
+          Break;
+        end;
+        Inc(Retries);
+        Inc(W.StEagain);
+        Pfd.fd := Sockets[SIdx];
+        Pfd.events := POLLOUT;
+        Pfd.revents := 0;
+        c_poll(@Pfd, 1, 2);
+        Continue;
+      end;
+      { The kernel refused message Done (sendmmsg fails only on the first one).
+        A GSO message goes out datagram by datagram instead; any other is
+        skipped. Either way, keep going with the rest of the batch. Only a run
+        of refused GSO messages (no UDP_SEGMENT support) turns GSO off. }
+      if W.TxMsgs[Done].msg_hdr.msg_controllen <> 0 then
+      begin
+        Inc(W.GsoFallbacks);
+        Inc(W.GsoFailStreak);
+        if not GsoFallbackLogged then
+        begin
+          GsoFallbackLogged := True;
+          WriteLn('GSO: the kernel refused a ',
+            TIovecPtr(W.TxMsgs[Done].msg_hdr.msg_iov)^.iov_len,
+            '-byte message at tick ', Tick, ' (errno ', Err,
+            '); sent unsegmented, GSO stays on');
+          Flush(Output);
+        end;
+        if (W.GsoFailStreak >= GSO_OFF_STREAK) and not GsoDisabled then
+        begin
+          GsoDisabled := True;
+          WriteLn('GSO off from tick ', Tick, ': ', GSO_OFF_STREAK,
+            ' GSO messages refused in a row (errno ', Err, ')');
+          Flush(Output);
+        end;
+        SendMsgUnsegmented(SIdx, Done, W);
+      end;
+      Inc(Done);
+      Retries := 0;
+    end;
+    Inc(W.StMsgs, Done - From);
   end;
-  W.TxCounts[SIdx] := 0;
+
+  function RangeBytes(From, Till: Integer): UInt64;
+  var
+    J: Integer;
+  begin
+    Result := 0;
+    for J := From to Till - 1 do
+      Inc(Result, TIovecPtr(W.TxMsgs[J].msg_hdr.msg_iov)^.iov_len);
+  end;
+
+begin
+  Total := W.TxCount;
+  Reordered := False;
+  for R := 0 to Total - 1 do
+    W.TxIovs[R].iov_base := @W.Arena[W.TxOffs[R]];
+  K := Total;
+  if W.ProbeThis then
+  begin
+    { TX probe: state-only messages go to the probe address, moved to the end
+      (whole mmsghdr entries, which keep pointing at their own peer and iov)
+      and sent in their own call so its time is the NIC path's alone }
+    ProbeN := 0;
+    for R := 0 to Total - 1 do
+      if W.TxStateOnly[R] then
+        PSockAddrIn(W.TxMsgs[R].msg_hdr.msg_name)^ := ProbeAddr;
+    K := 0;
+    for R := 0 to Total - 1 do
+      if PSockAddrIn(W.TxMsgs[R].msg_hdr.msg_name)^.addr <> ProbeAddr.addr then
+      begin
+        if R <> K then
+        begin
+          Tmp := W.TxMsgs[K];
+          W.TxMsgs[K] := W.TxMsgs[R];
+          W.TxMsgs[R] := Tmp;
+        end;
+        Inc(K);
+      end;
+    ProbeN := Total - K;
+    W.ProbeThis := False;
+    Reordered := True;
+    if ProbeN > 0 then
+    begin
+      Bytes := RangeBytes(K, Total);
+      T0 := NowUs;
+      SendRange(K, Total);
+      Inc(W.StProbeUs, NowUs - T0);
+      Inc(W.StProbeBytes, Bytes);
+      Inc(W.StProbeMsgs, ProbeN);
+    end;
+  end;
+  Bytes := RangeBytes(0, K);
+  T0 := NowUs;
+  SendRange(0, K);
+  Inc(W.StSendUs, NowUs - T0);
+  Inc(W.StSendBytes, Bytes);
+  W.TxCount := 0;
+  W.TxPort := -1;
+  { The probe moved whole entries: point each back at its own peer and iov }
+  if Reordered then
+    InitTxMsgs(W);
 end;
 {$ENDIF}
 
 procedure SendTickForPlayer(Slot: Integer; StateCount: Integer; var W: TWorkerScratch);
 var
   NumDgrams, Cap, I, Idx, Pos, NRelHere, Avail, RecsHere, StatePos, MaxRecs: Integer;
-  DgramIdx: Integer;
-  NeedSend: Boolean;
+  DgramIdx, Base, CurOff, LastLen: Integer;
+  NeedSend, AnyRel: Boolean;
   P: PByte;
   MsgLen: Word;
 {$IFDEF LINUX}
-  SIdx, C, SliceStart, SliceN, TotalBytes, DLen: Integer;
+  SIdx, C, SliceStart, SliceN, TotalBytes: Integer;
 {$ENDIF}
 
   procedure StartDgram;
   var
-    Pos0: Integer;
+    Pos0, NewLen: Integer;
   begin
-    if Length(W.OutDgrams) <= NumDgrams then
-      SetLength(W.OutDgrams, Length(W.OutDgrams) * 2);
-    P := @W.OutDgrams[NumDgrams].Data[0];
+    { The previous datagram is not the last: GSO needs it full size }
+    if (NumDgrams > 0) and (LastLen < DGRAM_MAX) then
+      FillChar(W.Arena[CurOff + LastLen], DGRAM_MAX - LastLen, 0);
+    CurOff := W.ArenaPos;
+    if CurOff + DGRAM_MAX > Length(W.Arena) then
+    begin
+      NewLen := Length(W.Arena) * 2;
+      while CurOff + DGRAM_MAX > NewLen do NewLen := NewLen * 2;
+      SetLength(W.Arena, NewLen);
+    end;
+    Inc(W.ArenaPos, DGRAM_MAX);
+    P := @W.Arena[CurOff];
     Pos0 := 0;
     WriteU8(P, Pos0, K_DATA);
     WriteU32(P, Pos0, Players[Slot].SessionId);
@@ -1695,14 +2004,21 @@ var
   begin
     if NumDgrams > 0 then
     begin
-      W.OutDgrams[NumDgrams - 1].Len := Pos;
-      W.OutDgrams[NumDgrams - 1].Data[19] := Byte(NRelHere and $FF);
-      W.OutDgrams[NumDgrams - 1].Data[20] := Byte((NRelHere shr 8) and $FF);
+      LastLen := Pos;
+      P[19] := Byte(NRelHere and $FF);
+      P[20] := Byte((NRelHere shr 8) and $FF);
     end;
   end;
 
 begin
   NumDgrams := 0;
+  AnyRel := False;
+  LastLen := 0;
+  CurOff := 0;
+  { Nothing waiting to be sent from this worker: reuse the arena from the start }
+  if W.TxCount = 0 then
+    W.ArenaPos := 0;
+  Base := W.ArenaPos;
   StartDgram;
 
   { 1. Pack reliable messages (new or due for resend) }
@@ -1711,7 +2027,7 @@ begin
   begin
     for I := 0 to Players[Slot].RelCount - 1 do
     begin
-      Idx := (Players[Slot].RelHead + I) mod Cap;
+      Idx := (Players[Slot].RelHead + I) and (Cap - 1);
       NeedSend := Players[Slot].RelOut[Idx].NeverSent or (Tick - Players[Slot].RelOut[Idx].SentTick >= RESEND_TICKS);
       if NeedSend then
       begin
@@ -1726,6 +2042,7 @@ begin
         Move(Players[Slot].RelOut[Idx].Data[0], P[Pos], MsgLen);
         Inc(Pos, Integer(MsgLen));
         Inc(NRelHere);
+        AnyRel := True;
         Players[Slot].RelOut[Idx].NeverSent := False;
         Players[Slot].RelOut[Idx].SentTick := Tick;
       end;
@@ -1766,72 +2083,67 @@ begin
     PosX[Slot], PosY[Slot], Players[Slot].Flags, Players[Slot].Layer);
   FinishCurrentDgram;
 
-  { 4. Patch seg/nseg and send }
+  { 4. Patch seg/nseg and send. Datagram D of this player is at
+    Base + D * DGRAM_MAX; all but the last are DGRAM_MAX long. }
+  for DgramIdx := 0 to NumDgrams - 1 do
+  begin
+    W.Arena[Base + DgramIdx * DGRAM_MAX + 17] := Byte(DgramIdx);
+    W.Arena[Base + DgramIdx * DGRAM_MAX + 18] := Byte(NumDgrams);
+  end;
 {$IFDEF LINUX}
   SIdx := Players[Slot].SockIdx;
   if SIdx >= MAX_PORTS then
   begin
     for DgramIdx := 0 to NumDgrams - 1 do
     begin
-      W.OutDgrams[DgramIdx].Data[17] := Byte(DgramIdx);
-      W.OutDgrams[DgramIdx].Data[18] := Byte(NumDgrams);
-      c_sendto(Sockets[SIdx], @W.OutDgrams[DgramIdx].Data[0],
-        W.OutDgrams[DgramIdx].Len, 0, @Players[Slot].Peer, SizeOf(TSockAddrIn));
+      if DgramIdx = NumDgrams - 1 then I := LastLen else I := DGRAM_MAX;
+      c_sendto(Sockets[SIdx], @W.Arena[Base + DgramIdx * DGRAM_MAX], I, 0,
+        @Players[Slot].Peer, SizeOf(TSockAddrIn));
     end;
+    if W.TxCount = 0 then W.ArenaPos := 0;
     Exit;
-  end;
-  for DgramIdx := 0 to NumDgrams - 1 do
-  begin
-    W.OutDgrams[DgramIdx].Data[17] := Byte(DgramIdx);
-    W.OutDgrams[DgramIdx].Data[18] := Byte(NumDgrams);
   end;
   SliceStart := 0;
   while SliceStart < NumDgrams do
   begin
     SliceN := NumDgrams - SliceStart;
-    if SliceN > 64 then SliceN := 64;
+    if SliceN > GsoMaxSegs then SliceN := GsoMaxSegs;
     if GsoDisabled then SliceN := 1;
-    TotalBytes := (SliceN - 1) * DGRAM_MAX + W.OutDgrams[SliceStart + SliceN - 1].Len;
-    if W.TxCounts[SIdx] >= TX_BATCH then
-      FlushTxBatch(SIdx, W);
-    C := W.TxCounts[SIdx];
-    if Length(W.TxBufs[SIdx, C]) < TotalBytes then
-      SetLength(W.TxBufs[SIdx, C], TotalBytes);
-    for DgramIdx := 0 to SliceN - 1 do
-    begin
-      DLen := W.OutDgrams[SliceStart + DgramIdx].Len;
-      Move(W.OutDgrams[SliceStart + DgramIdx].Data[0], W.TxBufs[SIdx, C][DgramIdx * DGRAM_MAX], DLen);
-      if (DgramIdx < SliceN - 1) and (DLen < DGRAM_MAX) then
-        FillChar(W.TxBufs[SIdx, C][DgramIdx * DGRAM_MAX + DLen], DGRAM_MAX - DLen, 0);
-    end;
-    W.TxPeers[SIdx, C] := Players[Slot].Peer;
-    W.TxIovs[SIdx, C].iov_base := @W.TxBufs[SIdx, C][0];
-    W.TxIovs[SIdx, C].iov_len := UInt64(TotalBytes);
-    FillChar(W.TxMsgs[SIdx, C], SizeOf(TMmsghdr), 0);
-    W.TxMsgs[SIdx, C].msg_hdr.msg_name := @W.TxPeers[SIdx, C];
-    W.TxMsgs[SIdx, C].msg_hdr.msg_namelen := SizeOf(TSockAddrIn);
-    W.TxMsgs[SIdx, C].msg_hdr.msg_iov := @W.TxIovs[SIdx, C];
-    W.TxMsgs[SIdx, C].msg_hdr.msg_iovlen := 1;
+    if SliceStart + SliceN = NumDgrams then
+      TotalBytes := (SliceN - 1) * DGRAM_MAX + LastLen
+    else
+      TotalBytes := SliceN * DGRAM_MAX;
+    { A flush sends only earlier, complete messages; this player's datagrams
+      stay where they are in the arena }
+    if (W.TxCount > 0) and ((W.TxPort <> SIdx) or (W.TxCount >= TX_BATCH)) then
+      FlushTxBatch(W.TxPort, W);
+    W.TxPort := SIdx;
+    C := W.TxCount;
+    W.TxOffs[C] := Base + SliceStart * DGRAM_MAX;
+    W.TxPeers[C] := Players[Slot].Peer;
+    W.TxStateOnly[C] := not AnyRel;
+    W.TxIovs[C].iov_len := UInt64(TotalBytes);
     if SliceN > 1 then
     begin
-      W.TxCmsgs[SIdx, C].cmsg_len := 18;
-      W.TxCmsgs[SIdx, C].cmsg_level := SOL_UDP;
-      W.TxCmsgs[SIdx, C].cmsg_type := UDP_SEGMENT;
-      W.TxCmsgs[SIdx, C].seg_size := DGRAM_MAX;
-      W.TxMsgs[SIdx, C].msg_hdr.msg_control := @W.TxCmsgs[SIdx, C];
-      W.TxMsgs[SIdx, C].msg_hdr.msg_controllen := 24;
+      W.TxMsgs[C].msg_hdr.msg_control := @W.TxCmsgs[C];
+      W.TxMsgs[C].msg_hdr.msg_controllen := 24;
+    end
+    else
+    begin
+      W.TxMsgs[C].msg_hdr.msg_control := nil;
+      W.TxMsgs[C].msg_hdr.msg_controllen := 0;
     end;
-    Inc(W.TxCounts[SIdx]);
+    Inc(W.TxCount);
     Inc(SliceStart, SliceN);
   end;
 {$ELSE}
   for DgramIdx := 0 to NumDgrams - 1 do
   begin
-    W.OutDgrams[DgramIdx].Data[17] := Byte(DgramIdx);
-    W.OutDgrams[DgramIdx].Data[18] := Byte(NumDgrams);
-    c_sendto(Sockets[Players[Slot].SockIdx], @W.OutDgrams[DgramIdx].Data[0],
-      W.OutDgrams[DgramIdx].Len, 0, @Players[Slot].Peer, SizeOf(TSockAddrIn));
+    if DgramIdx = NumDgrams - 1 then I := LastLen else I := DGRAM_MAX;
+    c_sendto(Sockets[Players[Slot].SockIdx], @W.Arena[Base + DgramIdx * DGRAM_MAX], I, 0,
+      @Players[Slot].Peer, SizeOf(TSockAddrIn));
   end;
+  W.ArenaPos := 0;
 {$ENDIF}
 end;
 
@@ -1850,6 +2162,22 @@ begin
   Move(Ox, W.StateBytes[Off + 4], 4);
   Move(Oy, W.StateBytes[Off + 8], 4);
   W.StateBytes[Off + 12] := OFlags;
+end;
+
+{ Copy grid entry K's prebuilt record to position Idx (as two 8-byte words:
+  the 3 bytes past it are overwritten by the next record or left as slack) }
+procedure PutRecK(var W: TWorkerScratch; Idx, K: Integer); inline;
+var
+  Off: Integer;
+  Src, Dst: PByte;
+begin
+  Off := Idx * STATE_REC_SIZE;
+  if Off + 16 > Length(W.StateBytes) then
+    SetLength(W.StateBytes, Length(W.StateBytes) * 2);
+  Src := @GridRec[K * STATE_REC_SIZE];
+  Dst := @W.StateBytes[Off];
+  PUInt64(Dst)^ := PUInt64(Src)^;
+  PUInt64(@Dst[8])^ := PUInt64(@Src[8])^;
 end;
 
 { Start a player's visibility pass: advance the stamp and mark every slot
@@ -1881,48 +2209,92 @@ begin
     M[VS[I]] := Hi or VI[I];
 end;
 
-procedure AddVisibleNeighbor(Slot, Other: Integer; Ox, Oy: Single; OId: UInt32; OFlags: Byte;
-  DistSq: Single; TickPhase: Cardinal; var W: TWorkerScratch; var StateCount: Integer); inline;
+{ Survey pass: grid entry K came into view of Slot. Kept apart from
+  AddVisibleNeighbor, which runs for every player in view, so that one stays
+  small enough to inline into the scan ([NoInline]: LLVM would otherwise
+  pull it back in, which makes AddVisibleNeighbor too big to inline). }
+[NoInline]
+procedure AddNewNeighbor(Slot, K, Other: Integer; OId: UInt32; var W: TWorkerScratch);
 var
   I, NewCap, FLen: Integer;
   RelPtr: PByte;
-  Key: UInt64;
 begin
-  if Other = Slot then Exit;
-  Key := (UInt64(W.CurStamp) shl 32) or OId;
-  if W.Mark[Other] = Key then
+  I := Players[Slot].VisCount;
+  if I >= Length(Players[Slot].VisSlots) then
   begin
-    W.Mark[Other] := Key + (UInt64(1) shl 32);
-    { Far records (50-155 units) go out every 4th tick, phased by the observed
-      player's id so each tick carries a quarter of them instead of all on one }
-    if (DistSq <= Single(NEAR_RADIUS_SQ)) or (((TickPhase + (OId and 3)) and 3) = 0) then
-    begin
-      PutStateRec(W, StateCount, OId, Ox, Oy, OFlags);
-      Inc(StateCount);
-    end;
-  end
-  else if DistSq <= Single(AOI_RADIUS_SQ) then
-  begin
-    W.Mark[Other] := Key + (UInt64(1) shl 32);
-    I := Players[Slot].VisCount;
-    if I >= Length(Players[Slot].VisSlots) then
-    begin
-      NewCap := Length(Players[Slot].VisSlots) * 2;
-      if NewCap < 64 then NewCap := 64;
-      SetLength(Players[Slot].VisSlots, NewCap);
-      SetLength(Players[Slot].VisIds, NewCap);
-    end;
-    Players[Slot].VisSlots[I] := Other;
-    Players[Slot].VisIds[I] := OId;
-    Inc(Players[Slot].VisCount);
+    NewCap := Length(Players[Slot].VisSlots) * 2;
+    if NewCap < 64 then NewCap := 64;
+    SetLength(Players[Slot].VisSlots, NewCap);
+    SetLength(Players[Slot].VisIds, NewCap);
+  end;
+  Players[Slot].VisSlots[I] := Other;
+  Players[Slot].VisIds[I] := OId;
+  Inc(Players[Slot].VisCount);
+  Inc(W.StNewVis);
 
+  FLen := InfoLen[Other];
+  if FLen > 0 then
+  begin
+    RelPtr := AllocReliableBuf(Slot, FLen);
+    if RelPtr <> nil then
+      Move(InfoFrames[Other * INFO_STRIDE], RelPtr^, FLen);
+  end
+  else
+  begin
     FLen := 8 + Length(Players[Other].Name);
     RelPtr := AllocReliableBuf(Slot, FLen);
     if RelPtr <> nil then
       BuildInfoFrame(RelPtr, OId, Players[Other].Name);
+  end;
+end;
 
-    PutStateRec(W, StateCount, OId, Ox, Oy, OFlags);
-    Inc(StateCount);
+{ Survey pass: grid entry K is within 155 units of Slot (Px, Py). Returns the
+  new record count. The squared distance is recomputed (the same float
+  operations as the scan's, so the same value) only where it decides
+  anything: for a player not yet in view, and for far records when the survey
+  scheme is off. Passing it in made the scan spill its distance vector to the
+  stack and reload one lane per hit. }
+function AddVisibleNeighbor(Slot, K: Integer; Px, Py: Single; TickPhase: Cardinal;
+  var W: TWorkerScratch; StateCount: Integer): Integer; inline;
+var
+  Other: Integer;
+  OId: UInt32;
+  Key: UInt64;
+  Dx, Dy: Single;
+begin
+  Result := StateCount;
+  Other := GridSlot[K];
+  if Other = Slot then Exit;
+  OId := GridId[K];
+  Key := (UInt64(W.CurStamp) shl 32) or OId;
+  if W.Mark[Other] = Key then
+  begin
+    W.Mark[Other] := Key + (UInt64(1) shl 32);
+    { Survey scheme: every kept record goes out on the viewer's survey tick.
+      Otherwise far records (50-155 units) go out every 4th tick, phased by
+      the observed player's id so each tick carries a quarter of them. }
+    if not SurveyMode then
+    begin
+      Dx := GridX[K] - Px;
+      Dy := GridY[K] - Py;
+      if (Dx * Dx + Dy * Dy > Single(NEAR_RADIUS_SQ)) and
+         (((TickPhase + (OId and 3)) and 3) <> 0) then
+        Exit;
+    end;
+    PutRecK(W, Result, K);
+    Inc(Result);
+  end
+  else
+  begin
+    Dx := GridX[K] - Px;
+    Dy := GridY[K] - Py;
+    if Dx * Dx + Dy * Dy <= Single(AOI_RADIUS_SQ) then
+    begin
+      W.Mark[Other] := Key + (UInt64(1) shl 32);
+      AddNewNeighbor(Slot, K, Other, OId, W);
+      PutRecK(W, Result, K);
+      Inc(Result);
+    end;
   end;
 end;
 
@@ -1966,6 +2338,13 @@ begin
     end;
   end;
   Players[Slot].VisCount := WriteIdx;
+  VisAtSurvey[Slot] := WriteIdx;
+  SurveyLast[Slot] := Tick;
+  { Next survey on the slot's own phase, so viewers welcomed together don't
+    all survey on the same tick; the gap is never more than 4 }
+  SurveyNext[Slot] := Tick + 4 - ((Tick + UInt32(Slot)) and 3);
+  Inc(W.StLeaves, LeaveCount);
+  Inc(W.StStates, StateCount);
 
   LIdx := 0;
   while LIdx < LeaveCount do
@@ -1991,6 +2370,294 @@ begin
     EnqueueReliable(Slot, @LeaderboardBuf[0], LeaderboardLen);
 
   SendTickForPlayer(Slot, StateCount, W);
+end;
+
+{ Near tick (survey scheme): a player within 50 units welcomed since this
+  viewer's last survey may not be in view yet. Entries added since the survey
+  sit at the end of the list, so only those are searched. }
+procedure AddNearNewcomer(Slot, K, Other: Integer; OId: UInt32;
+  var W: TWorkerScratch; var StateCount: Integer);
+var
+  I, NewCap, FLen: Integer;
+  RelPtr: PByte;
+begin
+  for I := VisAtSurvey[Slot] to Players[Slot].VisCount - 1 do
+    if Players[Slot].VisIds[I] = OId then
+    begin
+      PutRecK(W, StateCount, K);
+      Inc(StateCount);
+      Exit;
+    end;
+  I := Players[Slot].VisCount;
+  if I >= Length(Players[Slot].VisSlots) then
+  begin
+    NewCap := Length(Players[Slot].VisSlots) * 2;
+    if NewCap < 64 then NewCap := 64;
+    SetLength(Players[Slot].VisSlots, NewCap);
+    SetLength(Players[Slot].VisIds, NewCap);
+  end;
+  Players[Slot].VisSlots[I] := Other;
+  Players[Slot].VisIds[I] := OId;
+  Inc(Players[Slot].VisCount);
+  Inc(W.StNewVis);
+  FLen := InfoLen[Other];
+  if FLen > 0 then
+  begin
+    RelPtr := AllocReliableBuf(Slot, FLen);
+    if RelPtr <> nil then
+      Move(InfoFrames[Other * INFO_STRIDE], RelPtr^, FLen);
+  end
+  else
+  begin
+    FLen := 8 + Length(Players[Other].Name);
+    RelPtr := AllocReliableBuf(Slot, FLen);
+    if RelPtr <> nil then
+      BuildInfoFrame(RelPtr, OId, Players[Other].Name);
+  end;
+  PutRecK(W, StateCount, K);
+  Inc(StateCount);
+end;
+
+procedure NearHit(Slot, K: Integer; var W: TWorkerScratch; var StateCount: Integer); inline;
+begin
+  if GridSlot[K] = Slot then Exit;
+  if GridJoin[K] > SurveyLast[Slot] then
+    AddNearNewcomer(Slot, K, GridSlot[K], GridId[K], W, StateCount)
+  else
+  begin
+    PutRecK(W, StateCount, K);
+    Inc(StateCount);
+  end;
+end;
+
+procedure FinishNearAndSend(Slot: Integer; StateCount: Integer; var W: TWorkerScratch);
+begin
+  Inc(W.StStates, StateCount);
+  if LeaderboardPending then
+    EnqueueReliable(Slot, @LeaderboardBuf[0], LeaderboardLen);
+  SendTickForPlayer(Slot, StateCount, W);
+end;
+
+{ Near tick: the row's hits (ascending grid entries) become records. With
+  nobody welcomed since this viewer's last survey, consecutive entries are
+  copied as one run, skipping only the viewer; otherwise each goes through
+  NearHit, which looks out for newcomers. }
+procedure EmitNearHits(Slot, N: Integer; Fast: Boolean; var W: TWorkerScratch;
+  var StateCount: Integer);
+var
+  I, J, First, Last, SelfK, Len: Integer;
+begin
+  if not Fast then
+  begin
+    for I := 0 to N - 1 do
+      NearHit(Slot, W.Hits[I], W, StateCount);
+    Exit;
+  end;
+  if (StateCount + N) * STATE_REC_SIZE + 16 > Length(W.StateBytes) then
+  begin
+    Len := Length(W.StateBytes) * 2;
+    while (StateCount + N) * STATE_REC_SIZE + 16 > Len do Len := Len * 2;
+    SetLength(W.StateBytes, Len);
+  end;
+  SelfK := PlayerGridK[Slot];
+  I := 0;
+  while I < N do
+  begin
+    First := W.Hits[I];
+    J := I;
+    while (J + 1 < N) and (W.Hits[J + 1] = W.Hits[J] + 1) do Inc(J);
+    Last := W.Hits[J];
+    if (SelfK >= First) and (SelfK <= Last) then
+    begin
+      if SelfK > First then
+      begin
+        Move(GridRec[First * STATE_REC_SIZE], W.StateBytes[StateCount * STATE_REC_SIZE],
+          (SelfK - First) * STATE_REC_SIZE);
+        Inc(StateCount, SelfK - First);
+      end;
+      First := SelfK + 1;
+    end;
+    if Last >= First then
+    begin
+      Len := Last - First + 1;
+      if Len = 1 then
+        PutRecK(W, StateCount, First)
+      else
+        Move(GridRec[First * STATE_REC_SIZE], W.StateBytes[StateCount * STATE_REC_SIZE],
+          Len * STATE_REC_SIZE);
+      Inc(StateCount, Len);
+    end;
+    I := J + 1;
+  end;
+end;
+
+procedure ProcessNear4(Slot: Integer; var W: TWorkerScratch);
+var
+  I, Cx0, Cx1, Cy0, Cy1, Gy, Cell, K, KEnd, StateCount, NH: Integer;
+  Px, Py, Dx, Dy, Half, Ey, EySq: Single;
+  PxA, PyA, NearA: array[0..3] of Single;
+  Vpx, Vpy, VNearSq, Vdx, Vdy, Vd2: TS4;
+  Mask: Cardinal;
+  Fast: Boolean;
+  H: PInteger;
+begin
+  Px := PosX[Slot];
+  Py := PosY[Slot];
+  for I := 0 to 3 do
+  begin
+    PxA[I] := Px;
+    PyA[I] := Py;
+    NearA[I] := Single(NEAR_RADIUS_SQ);
+  end;
+  Vpx := VectorLoad(TS4, @PxA[0]);
+  Vpy := VectorLoad(TS4, @PyA[0]);
+  VNearSq := VectorLoad(TS4, @NearA[0]);
+  Cy0 := Trunc(Py - Single(NEAR_RADIUS)) div GRID_CELL;
+  Cy1 := Trunc(Py + Single(NEAR_RADIUS)) div GRID_CELL;
+  if Cy0 < 0 then Cy0 := 0;
+  if Cy1 >= GRID_DIM then Cy1 := GRID_DIM - 1;
+  StateCount := 0;
+  Fast := GridLastJoin <= SurveyLast[Slot];
+  for Gy := Cy0 to Cy1 do
+  begin
+    Ey := Single(Gy * GRID_CELL) - Py;
+    if Ey < 0.0 then
+    begin
+      Ey := Py - Single((Gy + 1) * GRID_CELL);
+      if Ey < 0.0 then Ey := 0.0;
+    end;
+    EySq := Ey * Ey;
+    if EySq > Single(NEAR_RADIUS_SQ) then Continue;
+    Half := Sqrt(Single(NEAR_RADIUS_SQ) - EySq) + 0.01;
+    Cx0 := Trunc(Px - Half) div GRID_CELL;
+    Cx1 := Trunc(Px + Half) div GRID_CELL;
+    if Cx0 < 0 then Cx0 := 0;
+    if Cx1 >= GRID_DIM then Cx1 := GRID_DIM - 1;
+    Cell := Gy * GRID_DIM;
+    K := CellStart[Cell + Cx0];
+    KEnd := CellStart[Cell + Cx1] + CellCounts[Cell + Cx1];
+    if KEnd <= K then Continue;
+    if Length(W.Hits) < KEnd - K + 8 then
+      SetLength(W.Hits, 2 * (KEnd - K) + 8);
+    H := @W.Hits[0];
+    NH := 0;
+    { Branch-free filter: each mask writes all 4 lanes' candidate indices,
+      and only its set bits count }
+    while K + 4 <= KEnd do
+    begin
+      Vdx := VectorLoad(TS4, @GridX[K]) - Vpx;
+      Vdy := VectorLoad(TS4, @GridY[K]) - Vpy;
+      Vd2 := Vdx * Vdx + Vdy * Vdy;
+      Mask := VectorMask(Vd2 <= VNearSq);
+      H[NH + 0] := K + NearBits[Mask, 0];
+      H[NH + 1] := K + NearBits[Mask, 1];
+      H[NH + 2] := K + NearBits[Mask, 2];
+      H[NH + 3] := K + NearBits[Mask, 3];
+      Inc(NH, NearCnt[Mask]);
+      Inc(K, 4);
+    end;
+    while K < KEnd do
+    begin
+      Dx := GridX[K] - Px;
+      Dy := GridY[K] - Py;
+      if Dx * Dx + Dy * Dy <= Single(NEAR_RADIUS_SQ) then
+      begin
+        H[NH] := K;
+        Inc(NH);
+      end;
+      Inc(K);
+    end;
+    if NH > 0 then
+      EmitNearHits(Slot, NH, Fast, W, StateCount);
+  end;
+  FinishNearAndSend(Slot, StateCount, W);
+end;
+
+[Target('avx2')]
+procedure ProcessNear8(Slot: Integer; var W: TWorkerScratch);
+var
+  I, Cx0, Cx1, Cy0, Cy1, Gy, Cell, K, KEnd, StateCount, NH: Integer;
+  Px, Py, Dx, Dy, Half, Ey, EySq: Single;
+  PxA, PyA, NearA: array[0..7] of Single;
+  Vpx, Vpy, VNearSq, Vdx, Vdy, Vd2: TS8;
+  Mask: Cardinal;
+  Fast: Boolean;
+  H: PInteger;
+begin
+  Px := PosX[Slot];
+  Py := PosY[Slot];
+  for I := 0 to 7 do
+  begin
+    PxA[I] := Px;
+    PyA[I] := Py;
+    NearA[I] := Single(NEAR_RADIUS_SQ);
+  end;
+  Vpx := VectorLoad(TS8, @PxA[0]);
+  Vpy := VectorLoad(TS8, @PyA[0]);
+  VNearSq := VectorLoad(TS8, @NearA[0]);
+  Cy0 := Trunc(Py - Single(NEAR_RADIUS)) div GRID_CELL;
+  Cy1 := Trunc(Py + Single(NEAR_RADIUS)) div GRID_CELL;
+  if Cy0 < 0 then Cy0 := 0;
+  if Cy1 >= GRID_DIM then Cy1 := GRID_DIM - 1;
+  StateCount := 0;
+  Fast := GridLastJoin <= SurveyLast[Slot];
+  for Gy := Cy0 to Cy1 do
+  begin
+    Ey := Single(Gy * GRID_CELL) - Py;
+    if Ey < 0.0 then
+    begin
+      Ey := Py - Single((Gy + 1) * GRID_CELL);
+      if Ey < 0.0 then Ey := 0.0;
+    end;
+    EySq := Ey * Ey;
+    if EySq > Single(NEAR_RADIUS_SQ) then Continue;
+    Half := Sqrt(Single(NEAR_RADIUS_SQ) - EySq) + 0.01;
+    Cx0 := Trunc(Px - Half) div GRID_CELL;
+    Cx1 := Trunc(Px + Half) div GRID_CELL;
+    if Cx0 < 0 then Cx0 := 0;
+    if Cx1 >= GRID_DIM then Cx1 := GRID_DIM - 1;
+    Cell := Gy * GRID_DIM;
+    K := CellStart[Cell + Cx0];
+    KEnd := CellStart[Cell + Cx1] + CellCounts[Cell + Cx1];
+    if KEnd <= K then Continue;
+    if Length(W.Hits) < KEnd - K + 8 then
+      SetLength(W.Hits, 2 * (KEnd - K) + 8);
+    H := @W.Hits[0];
+    NH := 0;
+    { Branch-free filter: each mask writes all 8 lanes' candidate indices,
+      and only its set bits count }
+    while K + 8 <= KEnd do
+    begin
+      Vdx := VectorLoad(TS8, @GridX[K]) - Vpx;
+      Vdy := VectorLoad(TS8, @GridY[K]) - Vpy;
+      Vd2 := Vdx * Vdx + Vdy * Vdy;
+      Mask := VectorMask(Vd2 <= VNearSq);
+      H[NH + 0] := K + NearBits[Mask, 0];
+      H[NH + 1] := K + NearBits[Mask, 1];
+      H[NH + 2] := K + NearBits[Mask, 2];
+      H[NH + 3] := K + NearBits[Mask, 3];
+      H[NH + 4] := K + NearBits[Mask, 4];
+      H[NH + 5] := K + NearBits[Mask, 5];
+      H[NH + 6] := K + NearBits[Mask, 6];
+      H[NH + 7] := K + NearBits[Mask, 7];
+      Inc(NH, NearCnt[Mask]);
+      Inc(K, 8);
+    end;
+    while K < KEnd do
+    begin
+      Dx := GridX[K] - Px;
+      Dy := GridY[K] - Py;
+      if Dx * Dx + Dy * Dy <= Single(NEAR_RADIUS_SQ) then
+      begin
+        H[NH] := K;
+        Inc(NH);
+      end;
+      Inc(K);
+    end;
+    if NH > 0 then
+      EmitNearHits(Slot, NH, Fast, W, StateCount);
+  end;
+  FinishNearAndSend(Slot, StateCount, W);
 end;
 
 procedure ProcessVisibilityAndSend4(Slot: Integer; var W: TWorkerScratch);
@@ -2057,8 +2724,7 @@ begin
       while Mask <> 0 do
       begin
         Lane := Integer(CountTrailingZeros(Mask));
-        AddVisibleNeighbor(Slot, GridSlot[K + Lane], GridX[K + Lane], GridY[K + Lane],
-          GridId[K + Lane], GridFlags[K + Lane], Vd2[Lane + 1], TickPhase, W, StateCount);
+        StateCount := AddVisibleNeighbor(Slot, K + Lane, Px, Py, TickPhase, W, StateCount);
         Mask := Mask and (Mask - 1);
       end;
       Inc(K, 4);
@@ -2071,7 +2737,7 @@ begin
       Dy := Oy - Py;
       DistSq := Dx * Dx + Dy * Dy;
       if DistSq <= Single(AOI_KEEP_SQ) then
-        AddVisibleNeighbor(Slot, GridSlot[K], Ox, Oy, GridId[K], GridFlags[K], DistSq, TickPhase, W, StateCount);
+        StateCount := AddVisibleNeighbor(Slot, K, Px, Py, TickPhase, W, StateCount);
       Inc(K);
     end;
   end;
@@ -2144,8 +2810,7 @@ begin
       while Mask <> 0 do
       begin
         Lane := Integer(CountTrailingZeros(Mask));
-        AddVisibleNeighbor(Slot, GridSlot[K + Lane], GridX[K + Lane], GridY[K + Lane],
-          GridId[K + Lane], GridFlags[K + Lane], Vd2[Lane + 1], TickPhase, W, StateCount);
+        StateCount := AddVisibleNeighbor(Slot, K + Lane, Px, Py, TickPhase, W, StateCount);
         Mask := Mask and (Mask - 1);
       end;
       Inc(K, 8);
@@ -2158,7 +2823,7 @@ begin
       Dy := Oy - Py;
       DistSq := Dx * Dx + Dy * Dy;
       if DistSq <= Single(AOI_KEEP_SQ) then
-        AddVisibleNeighbor(Slot, GridSlot[K], Ox, Oy, GridId[K], GridFlags[K], DistSq, TickPhase, W, StateCount);
+        StateCount := AddVisibleNeighbor(Slot, K, Px, Py, TickPhase, W, StateCount);
       Inc(K);
     end;
   end;
@@ -2171,6 +2836,7 @@ var
   WId: Integer;
   MyGen: UInt32;
   U, K: Integer;
+  BusyT0: UInt64;
 {$IFDEF LINUX}
   P, I: Integer;
   PinSet: array[0..15] of UInt64;
@@ -2193,6 +2859,7 @@ begin
       c_pthread_cond_wait(@WorkStartCond[0], @WorkMutex[0]);
     MyGen := WorkGen;
     c_pthread_mutex_unlock(@WorkMutex[0]);
+    BusyT0 := NowUs;
 
     while True do
     begin
@@ -2209,30 +2876,36 @@ begin
       if UseAvx2 then
       begin
         for K := WorkUnitStart[U] to WorkUnitEnd[U] do
-          ProcessVisibilityAndSend8(WorkSlots[K], WorkerScratch[WId]);
+          if SurveyMode and (Tick < SurveyNext[WorkSlots[K]]) then
+            ProcessNear8(WorkSlots[K], WorkerScratch[WId])
+          else
+            ProcessVisibilityAndSend8(WorkSlots[K], WorkerScratch[WId]);
       end
       else
       begin
         for K := WorkUnitStart[U] to WorkUnitEnd[U] do
-          ProcessVisibilityAndSend4(WorkSlots[K], WorkerScratch[WId]);
+          if SurveyMode and (Tick < SurveyNext[WorkSlots[K]]) then
+            ProcessNear4(WorkSlots[K], WorkerScratch[WId])
+          else
+            ProcessVisibilityAndSend4(WorkSlots[K], WorkerScratch[WId]);
       end;
 {$IFDEF LINUX}
       { Send the unit now instead of holding it until the worker runs dry }
-      P := WorkUnitPort[U];
-      if (P < MAX_PORTS) and (WorkerScratch[WId].TxCounts[P] > 0) then
-        FlushTxBatch(P, WorkerScratch[WId]);
+      if WorkerScratch[WId].TxCount > 0 then
+      begin
+        WorkerScratch[WId].ProbeThis := (U = ProbeUnit);
+        FlushTxBatch(WorkerScratch[WId].TxPort, WorkerScratch[WId]);
+      end;
 {$ENDIF}
     end;
 
 {$IFDEF LINUX}
-    { Safety net: normally empty, every unit flushes its own port }
-    for I := 0 to High(Sockets) do
-    begin
-      if (I < MAX_PORTS) and (WorkerScratch[WId].TxCounts[I] > 0) then
-        FlushTxBatch(I, WorkerScratch[WId]);
-    end;
+    { Safety net: normally empty, every unit flushes its batch }
+    if WorkerScratch[WId].TxCount > 0 then
+      FlushTxBatch(WorkerScratch[WId].TxPort, WorkerScratch[WId]);
 {$ENDIF}
 
+    Inc(WorkerScratch[WId].StBusyUs, NowUs - BusyT0);
     c_pthread_mutex_lock(@WorkMutex[0]);
     Inc(WorkersDone);
     if WorkersDone = NumWorkers then
@@ -2242,10 +2915,33 @@ begin
   Result := nil;
 end;
 
+procedure InitNearBits;
+var
+  M, B, C: Integer;
+begin
+  for M := 0 to 255 do
+  begin
+    C := 0;
+    for B := 0 to 7 do
+    begin
+      { C counts the set bits below B, so it never passes B }
+      invariant (C >= 0) and (C <= B);
+      NearBits[M, B] := 0;
+      if (M shr B) and 1 <> 0 then
+      begin
+        NearBits[M, C] := Byte(B);
+        Inc(C);
+      end;
+    end;
+    NearCnt[M] := Byte(C);
+  end;
+end;
+
 procedure InitWorkerPool;
 var
   I: Integer;
 begin
+  InitNearBits;
   c_pthread_mutex_init(@WorkMutex[0], nil);
   c_pthread_cond_init(@WorkStartCond[0], nil);
   c_pthread_cond_init(@WorkDoneCond[0], nil);
@@ -2255,6 +2951,10 @@ begin
   SetLength(WorkUnitStart, I);
   SetLength(WorkUnitEnd, I);
   SetLength(WorkUnitPort, I);
+{$IFDEF LINUX}
+  for I := 0 to NumWorkers - 1 do
+    InitTxMsgs(WorkerScratch[I]);
+{$ENDIF}
   for I := 0 to NumWorkers - 1 do
   begin
     WorkerIds[I] := I;
@@ -2454,6 +3154,136 @@ begin
   end;
 end;
 
+{ One tick of movement for slots 0..Count-1. On a map where every cell
+  allows layer 0, the vector step is exact for players on layer 0; the few
+  on another layer are stepped again from where they stood with the terrain
+  rule. On any other map every player takes the terrain rule. }
+procedure StepMovement(Count: Integer);
+var
+  I, N, S: Integer;
+  X, Y: Single;
+begin
+  if not TerrainLayer0All then
+  begin
+    for I := 0 to Count - 1 do
+    begin
+      X := PosX[I];
+      Y := PosY[I];
+      StepTerrain(X, Y, NormDx[I], NormDy[I], LayerOf[I]);
+      PosX[I] := X;
+      PosY[I] := Y;
+    end;
+    Exit;
+  end;
+  N := 0;
+  if NumOffLayer0 > 0 then
+    for I := 0 to Count - 1 do
+      if LayerOf[I] <> 0 then
+      begin
+        OffSlots[N] := I;
+        OffX[N] := PosX[I];
+        OffY[N] := PosY[I];
+        Inc(N);
+      end;
+  if UseAvx2 then
+    StepMovementVec8(Count)
+  else
+    StepMovementVec4(Count);
+  for I := 0 to N - 1 do
+  begin
+    S := OffSlots[I];
+    X := OffX[I];
+    Y := OffY[I];
+    StepTerrain(X, Y, NormDx[S], NormDy[S], LayerOf[S]);
+    PosX[S] := X;
+    PosY[S] := Y;
+  end;
+end;
+
+{ P3MMO_TXPROBE=a.b.c.d:port:every (see ProbeEvery); anything else leaves it off }
+procedure ParseTxProbe(const Spec: string);
+var
+  Parts: array[0..6] of Integer;
+  NP, I, V: Integer;
+  Ok: Boolean;
+begin
+  NP := 0; V := 0; Ok := Length(Spec) > 0;
+  for I := 1 to Length(Spec) + 1 do
+  begin
+    if (I > Length(Spec)) or (Spec[I] = '.') or (Spec[I] = ':') then
+    begin
+      if NP > 6 then begin Ok := False; Break; end;
+      Parts[NP] := V; Inc(NP); V := 0;
+    end
+    else if (Spec[I] >= '0') and (Spec[I] <= '9') then
+      V := V * 10 + (Ord(Spec[I]) - Ord('0'))
+    else
+      Ok := False;
+  end;
+  if not Ok or (NP <> 6) or (Parts[5] <= 0) then Exit;
+  FillChar(ProbeAddr, SizeOf(ProbeAddr), 0);
+  ProbeAddr.family := AF_INET;
+  ProbeAddr.port := Word(((Parts[4] and $FF) shl 8) or ((Parts[4] shr 8) and $FF));
+  ProbeAddr.addr := Cardinal(Parts[0] and $FF) or (Cardinal(Parts[1] and $FF) shl 8) or
+    (Cardinal(Parts[2] and $FF) shl 16) or (Cardinal(Parts[3] and $FF) shl 24);
+  ProbeEvery := Parts[5];
+  WriteLn('tx probe: every ', ProbeEvery, ' ticks to ', Parts[0], '.', Parts[1], '.',
+    Parts[2], '.', Parts[3], ':', Parts[4]);
+end;
+
+{ One line per slow tick: when it started (late), the time in each phase,
+  and what the workers did. Phase times are wall-clock microseconds; busy
+  and send are summed over the workers. }
+procedure LogTick(LateMs, TDrain, TMove, TGrid, TVis: UInt64);
+var
+  I, NewVis, Leaves, States, Msgs, Eagain, Dropped: Integer;
+  SendUs, BusyUs, MaxBusy, SendBytes, PrUs, PrBytes: UInt64;
+  PrMsgs: Integer;
+begin
+  SendBytes := 0; PrUs := 0; PrBytes := 0; PrMsgs := 0;
+  NewVis := 0; Leaves := 0; States := 0; Msgs := 0; Eagain := 0; Dropped := 0;
+  SendUs := 0; BusyUs := 0; MaxBusy := 0;
+  for I := 0 to NumWorkers - 1 do
+  begin
+    Inc(NewVis, WorkerScratch[I].StNewVis);
+    Inc(Leaves, WorkerScratch[I].StLeaves);
+    Inc(States, WorkerScratch[I].StStates);
+    Inc(Msgs, WorkerScratch[I].StMsgs);
+    Inc(Eagain, WorkerScratch[I].StEagain);
+    Inc(Dropped, WorkerScratch[I].StDropped);
+    Inc(SendUs, WorkerScratch[I].StSendUs);
+    Inc(BusyUs, WorkerScratch[I].StBusyUs);
+    Inc(SendBytes, WorkerScratch[I].StSendBytes);
+    Inc(PrUs, WorkerScratch[I].StProbeUs);
+    Inc(PrBytes, WorkerScratch[I].StProbeBytes);
+    Inc(PrMsgs, WorkerScratch[I].StProbeMsgs);
+    WorkerScratch[I].StSendBytes := 0; WorkerScratch[I].StProbeUs := 0;
+    WorkerScratch[I].StProbeBytes := 0; WorkerScratch[I].StProbeMsgs := 0;
+    if WorkerScratch[I].StBusyUs > MaxBusy then MaxBusy := WorkerScratch[I].StBusyUs;
+    WorkerScratch[I].StNewVis := 0; WorkerScratch[I].StLeaves := 0;
+    WorkerScratch[I].StStates := 0; WorkerScratch[I].StMsgs := 0;
+    WorkerScratch[I].StEagain := 0; WorkerScratch[I].StDropped := 0;
+    WorkerScratch[I].StSendUs := 0; WorkerScratch[I].StBusyUs := 0;
+  end;
+  if PrMsgs > 0 then
+  begin
+    WriteLn('PROBE ', Tick, ' lo ', Msgs - PrMsgs, ' msgs ', SendBytes, ' B ', SendUs,
+      ' us | nic ', PrMsgs, ' msgs ', PrBytes, ' B ', PrUs, ' us');
+    Flush(Output);
+  end;
+  if (TDrain + TMove + TGrid + TVis >= TickLogUs) or (LateMs >= 5) then
+  begin
+    WriteLn('TICK ', Tick, ' phase ', Tick mod HOTSPOT_EVERY_TICKS, ' late ', LateMs,
+      'ms | drain ', TDrain, ' move ', TMove, ' grid ', TGrid, ' vis ', TVis,
+      ' total ', TDrain + TMove + TGrid + TVis, 'us | rx ', TickRxPkts,
+      ' newvis ', NewVis, ' leaves ', Leaves, ' states ', States,
+      ' | msgs ', Msgs, ' eagain ', Eagain, ' dropped ', Dropped,
+      ' send ', SendUs, 'us busy ', BusyUs, 'us maxbusy ', MaxBusy, 'us');
+    Flush(Output);
+  end;
+  TickRxPkts := 0;
+end;
+
 procedure RunServer(const Cfg: TServerConfig);
 var
   I, RcvSz, SndSz, GotRcv, GotSnd: Integer;
@@ -2462,12 +3292,20 @@ var
   MtuDisc: Integer;
 {$ENDIF}
   StartMs, NextTickMs, Now, DueMs, LateMs: UInt64;
+  T0, T1, T2, T3, T4: UInt64;
   Tmp: array[0..63] of Byte;
   FLen: Integer;
   Silent: Boolean;
 begin
   InitServerState(Cfg);
   SkipAfterMs := UInt64(StrToIntDef(GetEnvironmentVariable('P3MMO_SKIP_LATE_MS'), 0));
+  TickLogUs := UInt64(StrToIntDef(GetEnvironmentVariable('P3MMO_TICKLOG'), 0)) * 1000;
+  ParseTxProbe(GetEnvironmentVariable('P3MMO_TXPROBE'));
+  SurveyMode := GetEnvironmentVariable('P3MMO_SURVEY') <> '0';
+{$IFDEF LINUX}
+  GsoMaxSegs := StrToIntDef(GetEnvironmentVariable('P3MMO_GSO_SEGS'), GSO_MAX_SEGS);
+  if (GsoMaxSegs < 1) or (GsoMaxSegs > 64) then GsoMaxSegs := GSO_MAX_SEGS;
+{$ENDIF}
 
   SetLength(Sockets, Cfg.NumPorts);
   { The kernel caps these at net.core.rmem_max / wmem_max (16 MB after
@@ -2501,6 +3339,9 @@ begin
     Cfg.BasePort + Cfg.NumPorts - 1, ' (udp) | io threads ', Length(Sockets),
     ' | workers ', NumWorkers, ' | hotspot seed ', Cfg.HotspotSeed,
     ' | rcvbuf ', GotRcv div 1024, ' KB sndbuf ', GotSnd div 1024, ' KB');
+  if Cfg.TerrainPath <> '' then
+    WriteLn('terrain: ', Cfg.TerrainPath, ' (free ', IntToHex(TerrainFree, 1), ', hotspot ',
+      IntToHex(TerrainHot, 1), ', hotspot on every cell: ', TerrainAllHot, ')');
   if SkipAfterMs > 0 then
     WriteLn('skip-late: on, ticks starting >= ', SkipAfterMs, ' ms late may go unsent (cap 0.3%)');
   Flush(Output);
@@ -2517,7 +3358,9 @@ begin
     Silent := SkipThisTick(LateMs);
 
     { 1. Drain incoming UDP packets }
+    T0 := NowUs;
     DrainSockets(Now);
+    T1 := NowUs;
 
     { 2. Advance hotspot every 1200 ticks }
     if (Tick > 0) and ((Tick mod HOTSPOT_EVERY_TICKS) = 0) then
@@ -2531,17 +3374,14 @@ begin
       end;
     end;
 
-    { 3. Vectorized movement }
+    { 3. Movement }
     if MaxSlotUsed >= 0 then
-    begin
-      if UseAvx2 then
-        StepMovementVec8(MaxSlotUsed + 1)
-      else
-        StepMovementVec4(MaxSlotUsed + 1);
-    end;
+      StepMovement(MaxSlotUsed + 1);
+    T2 := NowUs;
 
     { 4. Fused idle-drop, pulse-flash, leaderboard & spatial grid build }
     PrepareTickGrid(Now, (Tick > 0) and ((Tick mod 100) = 0));
+    T3 := NowUs;
 
     { 5. Parallel visibility + send snapshots. A silent tick sends nothing:
       reliable frames stay in each player's resend queue, the leaderboard
@@ -2558,6 +3398,13 @@ begin
       c_pthread_mutex_lock(@WorkMutex[0]);
       WorkNextUnit := 0;
       WorkersDone := 0;
+{$IFDEF LINUX}
+      ProbeUnit := -1;
+      if (ProbeEvery > 0) and ((Tick mod ProbeEvery) = 0) then
+        for I := 0 to WorkUnitCount - 1 do
+          if (ProbeUnit < 0) and (WorkUnitPort[I] = 0) then
+            ProbeUnit := I;
+{$ENDIF}
       Inc(WorkGen);
       c_pthread_cond_broadcast(@WorkStartCond[0]);
       while WorkersDone < NumWorkers do
@@ -2566,6 +3413,11 @@ begin
     end;
     if not Silent then
       LeaderboardPending := False;
+    if TickLogUs > 0 then
+    begin
+      T4 := NowUs;
+      LogTick(LateMs, T1 - T0, T2 - T1, T3 - T2, T4 - T3);
+    end;
 
     Inc(Tick);
     SleepUntilMs(NextTickMs);

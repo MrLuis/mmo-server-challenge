@@ -32,7 +32,10 @@ PROVED=(
   udp_server:AllocPlayerSlot
   udp_server:GridEntryLive
   udp_server:SessMapGet
+  udp_server:InitNearBits
   core_rules:RollUseOutcome
+  core_rules:HotAt
+  core_rules:SnapHotspot
 )
 
 OUT="$(mktemp)"

@@ -61,6 +61,7 @@ begin
   Cfg.BindAddr := GetArg('--bind', '0.0.0.0');
   Cfg.BasePort := Word(StrToIntDef(GetArg('--port', '7000'), 7000));
   Cfg.NumPorts := Word(StrToIntDef(GetArg('--ports', '16'), 16));
+  Cfg.TerrainPath := GetArg('--terrain', '');
   SeedStr := GetEnvironmentVariable('HOTSPOT_SEED');
   if SeedStr = '' then SeedStr := '1';
   Cfg.HotspotSeed := StrToQWordDef(SeedStr, 1);
